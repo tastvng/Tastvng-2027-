@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { 
   ArrowLeft, 
   Smartphone, 
@@ -538,13 +538,28 @@ export default function AdminScanner({
     }
   }, [sessions, handleIncomingScan]);
 
-  // High-frequency polling fallback (every 1800ms) across all active sessions
+  const hasActiveScannerSession = useMemo(() => {
+    return Array.from(sessions.values()).some(
+      (s: MobileScannerSession) => s.status !== 'desconnectat' && s.status !== 'caducat'
+    );
+  }, [sessions]);
+
+  // Polling fallback (every 3000ms) ONLY while at least one scanner session is active and tab is visible
   useEffect(() => {
+    if (!hasActiveScannerSession) {
+      return;
+    }
+
     const pollInterval = setInterval(async () => {
       if (!isComponentMounted.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
 
-      const currentSessions: MobileScannerSession[] = Array.from(sessionsRef.current.values());
-      for (const sess of currentSessions) {
+      const activeSessions: MobileScannerSession[] = Array.from(sessionsRef.current.values()).filter(
+        (s) => s.status !== 'desconnectat' && s.status !== 'caducat'
+      );
+      if (activeSessions.length === 0) return;
+
+      for (const sess of activeSessions) {
         try {
           const res = await apiPollSession(sess.sessionId, sess.syncKey, false);
           if (!isComponentMounted.current) return;
@@ -582,16 +597,16 @@ export default function AdminScanner({
               handleIncomingScan(res.code, sess.mobileName, sess.mobileId, scanId);
             }
           }
-        } catch (e) {
+        } catch {
           // network offline silent
         }
       }
-    }, 1800);
+    }, 3000);
 
     return () => {
       clearInterval(pollInterval);
     };
-  }, [handleIncomingScan]);
+  }, [hasActiveScannerSession, handleIncomingScan]);
 
   // Clean all channels ONLY when exiting the entire scanner panel to return to Dashboard!
   useEffect(() => {

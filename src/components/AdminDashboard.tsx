@@ -56,6 +56,7 @@ import { AdminStaffManagement } from './AdminStaffManagement';
 import { ResumEsmorzarsModal } from './ResumEsmorzarsModal';
 import { LlistatBanderesModal } from './LlistatBanderesModal';
 import { AdminDniMigrationModal } from './AdminDniMigrationModal';
+import { AdminMediaMigrationModal } from './AdminMediaMigrationModal';
 import { calculateDailySummaries } from '../dailySummary';
 import { calculateInscriptionOrderBreakdown, validateInscriptionTotal, getParticipantArmillaInfo } from '../utils/orderCalculations';
 import { getPaymentSummary, metodesTexto, formatEuro } from '../utils/paymentCalculations';
@@ -178,6 +179,7 @@ export default function AdminDashboard({
   const [showResumEsmorzarsModal, setShowResumEsmorzarsModal] = useState(false);
   const [showLlistatBanderesModal, setShowLlistatBanderesModal] = useState(false);
   const [showDniMigrationModal, setShowDniMigrationModal] = useState(false);
+  const [showMediaMigrationModal, setShowMediaMigrationModal] = useState(false);
   const [staffCount, setStaffCount] = useState<number>(3);
   const [inscriptionDeleteConfirmId, setInscriptionDeleteConfirmId] = useState<string | null>(null);
 
@@ -200,13 +202,22 @@ export default function AdminDashboard({
 
     async function loadAdminSettings() {
       try {
-        const { isSupabaseConfigured, getSupabaseSetting } = await import('../supabaseClient');
+        const { isSupabaseConfigured, preloadSupabaseSettings, getSupabaseSetting } = await import('../supabaseClient');
         if (!isSupabaseConfigured) return;
 
-        const instConn = await getSupabaseSetting('tast_sc_instagram_connected', '');
-        const instHnd = await getSupabaseSetting('tast_sc_instagram_handle', '');
-        const fbConn = await getSupabaseSetting('tast_sc_facebook_connected', '');
-        const fbHnd = await getSupabaseSetting('tast_sc_facebook_handle', '');
+        await preloadSupabaseSettings([
+          'tast_sc_instagram_connected',
+          'tast_sc_instagram_handle',
+          'tast_sc_facebook_connected',
+          'tast_sc_facebook_handle'
+        ], false);
+
+        const [instConn, instHnd, fbConn, fbHnd] = await Promise.all([
+          getSupabaseSetting('tast_sc_instagram_connected', ''),
+          getSupabaseSetting('tast_sc_instagram_handle', ''),
+          getSupabaseSetting('tast_sc_facebook_connected', ''),
+          getSupabaseSetting('tast_sc_facebook_handle', ''),
+        ]);
         if (instConn !== null && instConn !== '') setScInstagramConnected(instConn === 'true');
         if (instHnd) setScInstagramHandle(instHnd);
         if (fbConn !== null && fbConn !== '') setScFacebookConnected(fbConn === 'true');
@@ -235,10 +246,13 @@ export default function AdminDashboard({
     loadAdminSettings();
   }, []);
 
-  // Periodic background retry of pending / failed emails (every 2 minutes while Secretaría panel is open)
+  // Periodic background retry of pending / failed emails (every 10 minutes only when tab is visible)
   useEffect(() => {
     let isMounted = true;
     const retryPendingEmails = async () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        return;
+      }
       try {
         const { getAdminAccessToken } = await import('../supabaseClient');
         const token = await getAdminAccessToken();
@@ -264,7 +278,7 @@ export default function AdminDashboard({
     };
 
     const initialTimer = setTimeout(retryPendingEmails, 5000);
-    const interval = setInterval(retryPendingEmails, 2 * 60 * 1000);
+    const interval = setInterval(retryPendingEmails, 10 * 60 * 1000);
 
     return () => {
       isMounted = false;
@@ -1692,6 +1706,16 @@ export default function AdminDashboard({
                   <UploadCloud size={15} /> {language === 'ca' ? "Migrar DNI antics" : "Migrar DNI antiguos"}
                 </button>
 
+                <button 
+                  type="button"
+                  onClick={() => setShowMediaMigrationModal(true)}
+                  className="bg-fuchsia-600 hover:bg-fuchsia-700 text-white font-bold text-xs px-4 py-3 rounded-2xl transition-all shadow flex items-center gap-1.5 cursor-pointer"
+                  id="btn-migrate-media"
+                  title={language === 'ca' ? "Migrar imatges en Base64 de settings al bucket Storage 'portada'" : "Migrar imágenes Base64 de settings al bucket Storage 'portada'"}
+                >
+                  <UploadCloud size={15} /> {language === 'ca' ? "Migrar imatges a Storage" : "Migrar imágenes a Storage"}
+                </button>
+
                 {selectedIds.length > 0 && (
                   <button 
                     type="button"
@@ -3049,6 +3073,16 @@ export default function AdminDashboard({
           if (onRefreshInscripcions) {
             handleRefresh();
           }
+        }}
+      />
+
+      {/* 5. Modal: Migració d'imatges Base64 de settings al bucket Storage 'portada' */}
+      <AdminMediaMigrationModal
+        isOpen={showMediaMigrationModal}
+        onClose={() => setShowMediaMigrationModal(false)}
+        onMigrationComplete={() => {
+          window.dispatchEvent(new Event('portadaConfigChanged'));
+          window.dispatchEvent(new Event('hoursConfigChanged'));
         }}
       />
     </div>

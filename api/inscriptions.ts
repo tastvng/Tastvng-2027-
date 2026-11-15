@@ -591,16 +591,19 @@ export default async function inscriptionsHandler(req: any, res: any) {
       // 4. Before inserting, verify if another inscription already exists with the same email
       // and the exact same two members (Point 5). The same email with different couples is valid!
       try {
+        const norm = (s: string) => (s || '').trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, ' ');
+        const myEmail = contactEmail.toLowerCase();
+        const safeEmailFilter = myEmail.replace(/["\\(),]/g, '');
+
         const { data: existingRows, error: dupCheckErr } = await serverSupabase
           .from('inscripciones')
-          .select('c1Nom, c1Cognoms, c2Nom, c2Cognoms, c1Email, c2Email');
+          .select('c1Nom, c1Cognoms, c2Nom, c2Cognoms, c1Email, c2Email')
+          .or(`c1Email.ilike."${safeEmailFilter}",c2Email.ilike."${safeEmailFilter}"`);
 
         if (dupCheckErr) {
           console.error("[DUPLICATE_CHECK_ERROR] Error comprobant parelles duplicades a public.inscripciones:", dupCheckErr);
         }
 
-        const norm = (s: string) => (s || '').trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, ' ');
-        const myEmail = contactEmail.toLowerCase();
         const myC1 = `${norm(c1Nom)} ${norm(c1Cognoms)}`;
         const myC2 = `${norm(c2Nom)} ${norm(c2Cognoms)}`;
 
@@ -1039,7 +1042,29 @@ export default async function inscriptionsHandler(req: any, res: any) {
         });
       }
 
-      const count = data ? data.length : 0;
+      const slimRows = (data || []).map((row: any) => {
+        const rawResp = row.respostesCuestionari;
+        let respObj: Record<string, any> | null = null;
+        if (rawResp && typeof rawResp === 'object') {
+          respObj = rawResp;
+        } else if (typeof rawResp === 'string') {
+          try { respObj = JSON.parse(rawResp); } catch { respObj = null; }
+        }
+        if (!respObj) return row;
+
+        const slimResp: Record<string, any> = {};
+        for (const [k, v] of Object.entries(respObj)) {
+          if (k === 'observacions' || k === 'observaciones' || k === 'comentaris' || k === 'notes') continue;
+          if (typeof v === 'string' && (v.startsWith('data:') || v.length > 500)) continue;
+          slimResp[k] = v;
+        }
+        return {
+          ...row,
+          respostesCuestionari: slimResp
+        };
+      });
+
+      const count = slimRows.length;
       if (count === 0) {
         console.log("[Secretaría SELECT]: 0 registres trobats a public.inscripciones.");
       } else {
@@ -1050,7 +1075,7 @@ export default async function inscriptionsHandler(req: any, res: any) {
         ok: true,
         step: "secretaria_select",
         count,
-        data: data || []
+        data: slimRows
       });
     }
 
@@ -1327,10 +1352,12 @@ export default async function inscriptionsHandler(req: any, res: any) {
           if (!configVal) {
             const { data: scRows } = await serverSupabase
               .from('sistema_config')
-              .select('config')
+              .select('clau, valor, key, value')
+              .or('clau.eq.tast_config_2026,key.eq.tast_config_2026')
               .limit(1);
-            if (scRows && scRows[0]?.config) {
-              configVal = scRows[0].config;
+            if (scRows && scRows[0]) {
+              const rawSc = scRows[0].valor ?? scRows[0].value;
+              configVal = typeof rawSc === 'string' ? (() => { try { return JSON.parse(rawSc); } catch { return null; } })() : rawSc;
             }
           }
 

@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { Upload, Trash2, Image as ImageIcon } from 'lucide-react';
+import { Upload, Trash2, Loader2 } from 'lucide-react';
+import { uploadImageToPortadaBucket } from '../../../utils/storageMedia';
 
 interface FileUploadProps {
   label: string;
@@ -8,6 +9,8 @@ interface FileUploadProps {
   value?: string;
   required?: boolean;
   accept?: string;
+  maxWidth?: number;
+  storageFolder?: string;
 }
 
 export default function FileUpload({
@@ -16,9 +19,12 @@ export default function FileUpload({
   onChange,
   value,
   required,
-  accept = 'image/*'
+  accept = 'image/*',
+  maxWidth = 1600,
+  storageFolder = 'banners'
 }: FileUploadProps) {
   const [isDragging, setIsDragging] = useState(false);
+  const [isUploading, setIsUploading] = useState(false);
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
@@ -38,22 +44,30 @@ export default function FileUpload({
     }
   };
 
-  const processFile = (file: File) => {
+  const processFile = async (file: File) => {
     if (!file.type.startsWith('image/')) {
       alert("El fitxer ha de ser una imatge. / El archivo debe ser una imagen.");
       return;
     }
-    if (file.size > 1.5 * 1024 * 1024) {
-      alert("La imatge és massa gran (màxim 1.5MB). / La imagen es demasiado grande (máximo 1.5MB).");
+    if (file.size > 5 * 1024 * 1024) {
+      alert("La imatge és massa gran (màxim 5MB). / La imagen es demasiado grande (máximo 5MB).");
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const result = e.target?.result as string;
-      onChange(result);
-    };
-    reader.readAsDataURL(file);
+    setIsUploading(true);
+    try {
+      const { publicUrl } = await uploadImageToPortadaBucket(file, {
+        folder: storageFolder,
+        maxWidth,
+        quality: 0.8
+      });
+      onChange(publicUrl);
+    } catch (err: any) {
+      console.error("Error uploading file to Storage:", err);
+      alert(`Error pujant a Storage: ${err?.message || 'Error desconegut'}`);
+    } finally {
+      setIsUploading(false);
+    }
   };
 
   return (
@@ -72,7 +86,7 @@ export default function FileUpload({
             </div>
             <div className="overflow-hidden">
               <p className="text-[11px] font-mono text-zinc-400 truncate max-w-[200px]">
-                {value.startsWith('data:') ? 'Base64 Encoded Image' : value}
+                {value.startsWith('data:') ? 'Base64 (pendent de migrar)' : value}
               </p>
             </div>
           </div>
@@ -99,6 +113,7 @@ export default function FileUpload({
           <input
             type="file"
             accept={accept}
+            disabled={isUploading}
             onChange={(e) => {
               const file = e.target.files?.[0];
               if (file) processFile(file);
@@ -107,14 +122,14 @@ export default function FileUpload({
             required={required && !value}
           />
           <div className="p-3 bg-white border border-zinc-100 rounded-2xl shadow-sm text-zinc-400">
-            <Upload size={18} className="animate-pulse" />
+            {isUploading ? <Loader2 size={18} className="animate-spin text-[#ff0090]" /> : <Upload size={18} />}
           </div>
           <div className="space-y-0.5">
             <p className="text-xs font-semibold text-zinc-700">
-              Arrossega una imatge o fes clic per buscar-la
+              {isUploading ? "Optimitzant i pujant a Storage..." : "Arrossega una imatge o fes clic per buscar-la"}
             </p>
             <p className="text-[10px] text-zinc-400 font-mono">
-              PNG, JPG o WEBP fins a 1.5MB
+              WebP optimitzat ({maxWidth}px, q=0.8) &rarr; Storage
             </p>
           </div>
         </div>

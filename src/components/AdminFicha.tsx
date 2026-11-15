@@ -680,11 +680,24 @@ export default function AdminFicha({ registration, allInscripcions = [], config,
     let active = true;
     const recordId = registration.id;
 
-    async function loadFullDni() {
+    async function loadFullRecord() {
       try {
         const { getSupabaseInscripcionById } = await import('../supabaseClient');
         const full = await getSupabaseInscripcionById(recordId);
         if (full && active) {
+          if (full.respostesCuestionari && typeof full.respostesCuestionari === 'object') {
+            setRespostesCuestionari(prev => ({
+              ...full.respostesCuestionari,
+              ...prev
+            }));
+          }
+          if (Array.isArray(full.extresSeleccionats) && full.extresSeleccionats.length > 0) {
+            setExtresSeleccionats(prev => (prev && prev.length > 0 ? prev : full.extresSeleccionats!));
+          }
+          if (Array.isArray(full.pagaments) && full.pagaments.length > 0) {
+            setPagaments(prev => (prev && prev.length > 0 ? prev : full.pagaments!));
+          }
+
           const p1 = full.c1DniUrl || registration.c1DniUrl || '';
           const p2 = full.c2DniUrl || registration.c2DniUrl || '';
           if (p1 && p1 !== c1RawPath) {
@@ -697,7 +710,7 @@ export default function AdminFicha({ registration, allInscripcions = [], config,
           }
         }
       } catch (err) {
-        console.warn("Could not lazy-load DNI images from Supabase:", err);
+        console.warn("Could not lazy-load full record / DNI images from Supabase:", err);
       }
     }
 
@@ -708,7 +721,7 @@ export default function AdminFicha({ registration, allInscripcions = [], config,
       resolveDni2(registration.c2DniUrl);
     }
 
-    loadFullDni();
+    loadFullRecord();
 
     return () => {
       active = false;

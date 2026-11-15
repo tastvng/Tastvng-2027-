@@ -7,6 +7,7 @@ import { useToast } from '../hooks/useToast';
 import { saveLogger } from '../services/SaveLogger';
 import { useActiveYear } from '../hooks/useActiveYear';
 import { DEFAULT_CATEGORIA_DESCRIPTIONS } from '../data';
+import { uploadImageToPortadaBucket } from '../utils/storageMedia';
 
 export const DEFAULT_PORTADA_DATA = {
   ca: {
@@ -1018,7 +1019,8 @@ export default function AdminPortada({ onAddLog }: AdminPortadaProps) {
     value,
     onChange,
     type,
-    placeholder
+    placeholder,
+    maxWidth = 1600
   }: {
     labelCa: string;
     labelEs: string;
@@ -1027,8 +1029,10 @@ export default function AdminPortada({ onAddLog }: AdminPortadaProps) {
     onChange: (val: string) => void;
     type: 'image' | 'video';
     placeholder: string;
+    maxWidth?: number;
   }) => {
     const [isDragging, setIsDragging] = useState(false);
+    const [isUploading, setIsUploading] = useState(false);
 
     const handleDragOver = (e: React.DragEvent) => {
       e.preventDefault();
@@ -1048,36 +1052,40 @@ export default function AdminPortada({ onAddLog }: AdminPortadaProps) {
       }
     };
 
-    const processFile = (file: File) => {
-      const isTypeOk = type === 'image' 
-        ? file.type.startsWith('image/') 
-        : file.type.startsWith('video/');
-      
-      if (!isTypeOk) {
-        alert(language === 'ca' 
-          ? `El fitxer ha de ser un format de ${type === 'image' ? 'imatge' : 'vídeo'}.` 
-          : `El archivo debe ser un formato de ${type === 'image' ? 'imagen' : 'video'}.`
+    const processFile = async (file: File) => {
+      if (type === 'video') {
+        alert(language === 'ca'
+          ? "Els vídeos no es poden desar en Base64. Introdueix una URL externa (Vimeo, YouTube o MP4 allotjat)."
+          : "Los vídeos no se pueden guardar en Base64. Introduce una URL externa (Vimeo, YouTube o MP4 alojado)."
         );
         return;
       }
 
-      // Max size check: warn of localstorage constraint
-      const maxMb = type === 'image' ? 1.5 : 4.0;
-      if (file.size > maxMb * 1024 * 1024) {
-        const confirmGo = window.confirm(language === 'ca'
-          ? `⚠️ Avís: El fitxer pesa ${(file.size / (1024*1024)).toFixed(1)}MB. Per problemes de límit d'emmagatzematge LocalStorage al navegador, es recomana utilitzar fitxers de menys de ${maxMb}MB o fer servir enllaços/URLs. Desitgeu continuar de totes maneres?`
-          : `⚠️ Aviso: El archivo pesa ${(file.size / (1024*1024)).toFixed(1)}MB. Por límites de capacidad de LocalStorage en el navegador, se recomienda usar archivos de menos de ${maxMb}MB o usar enlaces/URLs. ¿Deseas continuar de todas formas?`
+      if (!file.type.startsWith('image/')) {
+        alert(language === 'ca'
+          ? "El fitxer ha de ser un format d'imatge."
+          : "El archivo debe ser un formato de imagen."
         );
-        if (!confirmGo) return;
+        return;
       }
 
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        if (event.target?.result) {
-          onChange(event.target.result as string);
-        }
-      };
-      reader.readAsDataURL(file);
+      setIsUploading(true);
+      try {
+        const { publicUrl } = await uploadImageToPortadaBucket(file, {
+          folder: 'portada',
+          maxWidth,
+          quality: 0.8
+        });
+        onChange(publicUrl);
+      } catch (err: any) {
+        console.error("Error pujant imatge a Storage portada:", err);
+        alert(language === 'ca'
+          ? `Error pujant la imatge a Storage: ${err?.message || 'Error desconegut'}`
+          : `Error subiendo la imagen a Storage: ${err?.message || 'Error desconocido'}`
+        );
+      } finally {
+        setIsUploading(false);
+      }
     };
 
     const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1118,69 +1126,79 @@ export default function AdminPortada({ onAddLog }: AdminPortadaProps) {
           )}
         </div>
 
-        {/* Drag and Drop Zone */}
-        <div
-          onDragOver={handleDragOver}
-          onDragLeave={handleDragLeave}
-          onDrop={handleDrop}
-          onClick={() => {
-            const el = document.getElementById(`file-picker-${id}`);
-            el?.click();
-          }}
-          className={`border border-dashed rounded-xl p-3 text-center flex flex-col items-center justify-center transition-all cursor-pointer ${
-            isDragging 
-              ? 'border-[#ff0090] bg-fuchsia-50/20' 
-              : isBase64
-                ? 'border-emerald-300 bg-emerald-50/5' 
-                : 'border-zinc-200 bg-white hover:border-[#ff0090]'
-          }`}
-        >
-          <input 
-            type="file"
-            id={`file-picker-${id}`}
-            accept={type === 'image' ? 'image/*' : 'video/*'}
-            className="hidden"
-            onChange={handleFileSelect}
-          />
-          
-          {isBase64 ? (
-            <div className="flex items-center gap-2 text-xs">
-              {type === 'image' ? (
+        {/* Upload Zone (images only) or external URL notice for videos */}
+        {type === 'video' ? (
+          <div className="border border-dashed border-zinc-200 rounded-xl p-2.5 text-center bg-zinc-50 text-[10px] text-zinc-500 font-mono">
+            {language === 'ca'
+              ? "Introdueix un enllaç extern de Vimeo, YouTube o MP4 (els vídeos locals en Base64 no es permeten)."
+              : "Introduce un enlace externo de Vimeo, YouTube o MP4 (no se permiten vídeos locales en Base64)."}
+          </div>
+        ) : (
+          <div
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
+            onDrop={handleDrop}
+            onClick={() => {
+              if (isUploading) return;
+              const el = document.getElementById(`file-picker-${id}`);
+              el?.click();
+            }}
+            className={`border border-dashed rounded-xl p-3 text-center flex flex-col items-center justify-center transition-all cursor-pointer ${
+              isDragging 
+                ? 'border-[#ff0090] bg-fuchsia-50/20' 
+                : isBase64
+                  ? 'border-amber-300 bg-amber-50/20'
+                  : 'border-zinc-200 bg-white hover:border-[#ff0090]'
+            }`}
+          >
+            <input 
+              type="file"
+              id={`file-picker-${id}`}
+              accept="image/*"
+              className="hidden"
+              onChange={handleFileSelect}
+            />
+            
+            {isUploading ? (
+              <div className="flex items-center gap-2 py-2 text-xs font-bold text-[#ff0090]">
+                <Upload size={14} className="animate-bounce shrink-0" />
+                <span>{language === 'ca' ? "Optimitzant WebP i pujant a Storage..." : "Optimizando WebP y subiendo a Storage..."}</span>
+              </div>
+            ) : isBase64 ? (
+              <div className="flex items-center gap-2 text-xs">
                 <img 
                   src={value} 
                   alt="thumbnail" 
                   className="w-10 h-8 rounded object-cover border bg-white" 
                 />
-              ) : (
-                <div className="w-10 h-8 rounded bg-zinc-900 flex items-center justify-center text-fuchsia-400 font-mono text-[7px] font-bold">Base64</div>
-              )}
-              <div className="text-left leading-none">
-                <span className="text-[10px] text-emerald-600 font-bold block">
-                  ✓ {language === 'ca' ? "FITXER LOCAL PUJAT" : "ARCHIVO LOCAL CARGADO"}
-                </span>
-                <span className="text-[8px] text-zinc-400 font-mono mt-0.5 block italic">
-                  {(value.length * 0.75 / (1024 * 1024)).toFixed(2)} MB {language === 'ca' ? "(Base64)" : "(Base64)"}
-                </span>
+                <div className="text-left leading-none">
+                  <span className="text-[10px] text-amber-700 font-bold block">
+                    ⚠️ {language === 'ca' ? "IMATGE BASE64 ANTIGA" : "IMAGEN BASE64 ANTIGUA"}
+                  </span>
+                  <span className="text-[8px] text-zinc-500 font-mono mt-0.5 block">
+                    {(value.length * 0.75 / 1024).toFixed(0)} kB &bull; {language === 'ca' ? "Puja un nou fitxer o migra-ho a Storage" : "Sube un archivo nuevo o mígralo a Storage"}
+                  </span>
+                </div>
               </div>
-            </div>
-          ) : (
-            <div className="flex items-center gap-2 justify-center py-2.5">
-              <Upload size={14} className="text-[#ff0090] animate-bounce shrink-0" />
-              <div className="text-left leading-tight">
-                <span className="text-[10px] font-bold text-zinc-700 block">
-                  {language === 'ca' 
-                    ? "Arrossegueu o pugeu fitxer local d'imatge/vídeo" 
-                    : "Arrastrad o subid archivo local de imagen/video"}
-                </span>
-                <span className="text-[8px] text-zinc-400 block font-mono">
-                  {type === 'image' 
-                    ? "Formats suportats: PNG, JPG, BMP, WEBP, SVG" 
-                    : "Formats suportats: MP4, WEBM, MOV, etc."}
-                </span>
+            ) : (
+              <div className="flex items-center gap-2 justify-center py-2.5">
+                <Upload size={14} className="text-[#ff0090] shrink-0" />
+                <div className="text-left leading-tight">
+                  <span className="text-[10px] font-bold text-zinc-700 block">
+                    {language === 'ca' 
+                      ? "Arrossega o puja una imatge (WebP optimitzat a Storage)" 
+                      : "Arrastra o sube una imagen (WebP optimizado a Storage)"}
+                  </span>
+                  <span className="text-[8px] text-zinc-400 block font-mono">
+                    {language === 'ca'
+                      ? `Redimensionat automàtic a ${maxWidth}px WebP (q=0.8)`
+                      : `Redimensionado automático a ${maxWidth}px WebP (q=0.8)`}
+                  </span>
+                </div>
               </div>
-            </div>
-          )}
-        </div>
+            )}
+          </div>
+        )}
       </div>
     );
   };

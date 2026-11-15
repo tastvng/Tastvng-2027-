@@ -210,14 +210,24 @@ export async function sendConfirmationEmail(options: SendConfirmationOptions): P
     });
 
     let dbConfigVal: any = null;
+    var emailLogoUrl = '';
     try {
-      const { data: stRow } = await supabase
+      const { data: stRows } = await supabase
         .from('settings')
-        .select('value')
-        .eq('key', 'tast_config_2026')
-        .maybeSingle();
-      if (stRow?.value) {
-        dbConfigVal = typeof stRow.value === 'string' ? JSON.parse(stRow.value) : stRow.value;
+        .select('key, value')
+        .in('key', ['tast_config_2026', 'tast_email_logo']);
+      for (const stRow of stRows || []) {
+        if (stRow.key === 'tast_config_2026' && stRow.value) {
+          dbConfigVal = typeof stRow.value === 'string' ? JSON.parse(stRow.value) : stRow.value;
+        } else if (stRow.key === 'tast_email_logo' && stRow.value) {
+          const rawLogo = typeof stRow.value === 'string' ? stRow.value.trim() : '';
+          if (/^https?:\/\//i.test(rawLogo)) {
+            emailLogoUrl = rawLogo;
+          }
+        }
+      }
+      if (!emailLogoUrl && dbConfigVal?.logoImgUrl && /^https?:\/\//i.test(String(dbConfigVal.logoImgUrl))) {
+        emailLogoUrl = String(dbConfigVal.logoImgUrl).trim();
       }
     } catch {}
 
@@ -269,12 +279,14 @@ export async function sendConfirmationEmail(options: SendConfirmationOptions): P
     `;
   }
 
+  const headerBrandHtml = emailLogoUrl
+    ? `<img src="${emailLogoUrl}" alt="El Tast" style="max-height: 80px; max-width: 240px; height: auto; display: inline-block; margin-bottom: 8px;" />`
+    : `<span style="background-color: #ff0090; color: #ffffff; padding: 10px 24px; font-size: 13px; font-weight: bold; border-radius: 50px; letter-spacing: 1px; display: inline-block; text-transform: uppercase;">EL TAST</span>`;
+
   const html = `
     <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 620px; margin: 0 auto; padding: 32px 24px; border: 1px solid #e2e4e8; border-radius: 24px; background-color: #ffffff; color: #111115;">
       <div style="text-align: center; margin-bottom: 25px;">
-        <span style="background-color: #ff0090; color: #ffffff; padding: 10px 24px; font-size: 13px; font-weight: bold; border-radius: 50px; letter-spacing: 1px; display: inline-block; text-transform: uppercase;">
-          EL TAST
-        </span>
+        ${headerBrandHtml}
       </div>
 
       ${correctionBannerHtml}

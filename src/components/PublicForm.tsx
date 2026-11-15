@@ -396,24 +396,7 @@ export default function PublicForm({ config, onSubmit, onGoToLogin }: PublicForm
   const [submitProgress, setSubmitProgress] = useState(0);
   const [errors, setErrors] = useState<Record<string, string>>({});
 
-  // Load existing registrations for live duplicate detection
-  const [existingInscripcions, setExistingInscripcions] = useState<Inscripcio[]>([]);
-  useEffect(() => {
-    async function loadInscripcions() {
-      try {
-        const { getSupabaseInscripciones, isSupabaseConfigured } = await import('../supabaseClient');
-        if (isSupabaseConfigured) {
-          const list = await getSupabaseInscripciones();
-          if (list && list.length > 0) {
-            setExistingInscripcions(list);
-          }
-        }
-      } catch (e) {
-        console.error("Error loading existing inscriptions in PublicForm:", e);
-      }
-    }
-    loadInscripcions();
-  }, []);
+  // Duplicate detection is handled authoritatively by /api/inscriptions filtered by email on submit
 
   // sistema_config data state for category descriptions and settings
   const [configData, setConfigData] = useState<SistemaConfigItem[]>([]);
@@ -452,7 +435,7 @@ export default function PublicForm({ config, onSubmit, onGoToLogin }: PublicForm
     let active = true;
     const loadCategoryDescriptions = async () => {
       try {
-        const [items, { getSupabaseSetting, isSupabaseConfigured }] = await Promise.all([
+        const [items, { preloadSupabaseSettings, getSupabaseSetting, isSupabaseConfigured }] = await Promise.all([
           fetchSistemaConfig(),
           import('../supabaseClient')
         ]);
@@ -460,11 +443,17 @@ export default function PublicForm({ config, onSubmit, onGoToLogin }: PublicForm
           setConfigData(items);
         }
         if (isSupabaseConfigured) {
+          await preloadSupabaseSettings([
+            'categoria_adulta_desc_ca',
+            'categoria_adulta_desc_es',
+            'categoria_juvenil_desc_ca',
+            'categoria_juvenil_desc_es'
+          ], false);
           const [adultaCa, adultaEs, juvenilCa, juvenilEs] = await Promise.all([
-            getSupabaseSetting<string>('categoria_adulta_desc_ca', DEFAULT_CATEGORIA_DESCRIPTIONS.categoria_adulta_desc_ca, true),
-            getSupabaseSetting<string>('categoria_adulta_desc_es', DEFAULT_CATEGORIA_DESCRIPTIONS.categoria_adulta_desc_es, true),
-            getSupabaseSetting<string>('categoria_juvenil_desc_ca', DEFAULT_CATEGORIA_DESCRIPTIONS.categoria_juvenil_desc_ca, true),
-            getSupabaseSetting<string>('categoria_juvenil_desc_es', DEFAULT_CATEGORIA_DESCRIPTIONS.categoria_juvenil_desc_es, true),
+            getSupabaseSetting<string>('categoria_adulta_desc_ca', DEFAULT_CATEGORIA_DESCRIPTIONS.categoria_adulta_desc_ca, false),
+            getSupabaseSetting<string>('categoria_adulta_desc_es', DEFAULT_CATEGORIA_DESCRIPTIONS.categoria_adulta_desc_es, false),
+            getSupabaseSetting<string>('categoria_juvenil_desc_ca', DEFAULT_CATEGORIA_DESCRIPTIONS.categoria_juvenil_desc_ca, false),
+            getSupabaseSetting<string>('categoria_juvenil_desc_es', DEFAULT_CATEGORIA_DESCRIPTIONS.categoria_juvenil_desc_es, false),
           ]);
           if (active) {
             const resolved = {
@@ -544,52 +533,11 @@ export default function PublicForm({ config, onSubmit, onGoToLogin }: PublicForm
   const descripcioJuvenilCA = cleanCategoryText(liveConfig.categoriaJuvenilDescCA || configData.find(c => c.clau === 'descripcio_parella_juvenil_ca')?.valor?.text || categoriaDesc.categoria_juvenil_desc_ca || DEFAULT_CATEGORIA_DESCRIPTIONS.categoria_juvenil_desc_ca);
   const descripcioJuvenilES = cleanCategoryText(liveConfig.categoriaJuvenilDescES || configData.find(c => c.clau === 'descripcio_parella_juvenil_es')?.valor?.text || categoriaDesc.categoria_juvenil_desc_es || DEFAULT_CATEGORIA_DESCRIPTIONS.categoria_juvenil_desc_es);
 
-  // Live duplicate check flags for Comparser 1 & 2
-  const isC1NameDuplicate = useMemo(() => {
-    if (!c1Nom.trim() || !c1Cognoms.trim()) return false;
-    const nomNorm = c1Nom.trim().toLowerCase().replace(/\s+/g, ' ');
-    const cognomsNorm = c1Cognoms.trim().toLowerCase().replace(/\s+/g, ' ');
-    return existingInscripcions.some(ins => {
-      const insC1Nom = (ins.c1Nom || '').trim().toLowerCase().replace(/\s+/g, ' ');
-      const insC1Cognoms = (ins.c1Cognoms || '').trim().toLowerCase().replace(/\s+/g, ' ');
-      const insC2Nom = (ins.c2Nom || '').trim().toLowerCase().replace(/\s+/g, ' ');
-      const insC2Cognoms = (ins.c2Cognoms || '').trim().toLowerCase().replace(/\s+/g, ' ');
-      return (nomNorm === insC1Nom && cognomsNorm === insC1Cognoms) || 
-             (nomNorm === insC2Nom && cognomsNorm === insC2Cognoms);
-    });
-  }, [c1Nom, c1Cognoms, existingInscripcions]);
-
-  const isCoupleEmailDuplicate = useMemo(() => {
-    if (!emailContactoPareja.trim()) return false;
-    const emailNorm = emailContactoPareja.trim().toLowerCase();
-    return existingInscripcions.some(ins => 
-      (ins.emailContactoPareja || ins.c1Email || '').trim().toLowerCase() === emailNorm || 
-      (ins.c2Email || '').trim().toLowerCase() === emailNorm
-    );
-  }, [emailContactoPareja, existingInscripcions]);
-
-  const isCouplePhoneDuplicate = useMemo(() => {
-    if (!telefonContactoPareja.trim()) return false;
-    const phoneNorm = telefonContactoPareja.trim().replace(/\s+/g, '');
-    return existingInscripcions.some(ins => 
-      (ins.telefonContactoPareja || ins.c1Telefon || '').trim().replace(/\s+/g, '') === phoneNorm || 
-      (ins.c2Telefon || '').trim().replace(/\s+/g, '') === phoneNorm
-    );
-  }, [telefonContactoPareja, existingInscripcions]);
-
-  const isC2NameDuplicate = useMemo(() => {
-    if (!c2Nom.trim() || !c2Cognoms.trim()) return false;
-    const nomNorm = c2Nom.trim().toLowerCase().replace(/\s+/g, ' ');
-    const cognomsNorm = c2Cognoms.trim().toLowerCase().replace(/\s+/g, ' ');
-    return existingInscripcions.some(ins => {
-      const insC1Nom = (ins.c1Nom || '').trim().toLowerCase().replace(/\s+/g, ' ');
-      const insC1Cognoms = (ins.c1Cognoms || '').trim().toLowerCase().replace(/\s+/g, ' ');
-      const insC2Nom = (ins.c2Nom || '').trim().toLowerCase().replace(/\s+/g, ' ');
-      const insC2Cognoms = (ins.c2Cognoms || '').trim().toLowerCase().replace(/\s+/g, ' ');
-      return (nomNorm === insC1Nom && cognomsNorm === insC1Cognoms) || 
-             (nomNorm === insC2Nom && cognomsNorm === insC2Cognoms);
-    });
-  }, [c2Nom, c2Cognoms, existingInscripcions]);
+  // Server performs filtered duplicate verification upon submission (no full-table client download)
+  const isC1NameDuplicate = false;
+  const isCoupleEmailDuplicate = false;
+  const isCouplePhoneDuplicate = false;
+  const isC2NameDuplicate = false;
   
   // Camera Modal state
   const [cameraOwner, setCameraOwner] = useState<'c1' | 'c2' | null>(null);
@@ -1128,48 +1076,7 @@ export default function PublicForm({ config, onSubmit, onGoToLogin }: PublicForm
       setVideoWatchedError(videoMsg);
     }
 
-    // Check duplicates against existing registrations
-    try {
-      if (existingInscripcions && existingInscripcions.length > 0) {
-        const c1NomNormalized = c1Nom.trim().toLowerCase().replace(/\s+/g, ' ');
-        const c1CognomsNormalized = c1Cognoms.trim().toLowerCase().replace(/\s+/g, ' ');
-        
-        const c2NomNormalized = c2Nom.trim().toLowerCase().replace(/\s+/g, ' ');
-        const norm = (s: string) => s.trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, ' ');
-        const myEmail = emailContactoPareja.trim().toLowerCase();
-        const myC1 = `${norm(c1Nom)} ${norm(c1Cognoms)}`;
-        const myC2 = `${norm(c2Nom)} ${norm(c2Cognoms)}`;
-
-        let coupleAlreadyRegistered = false;
-
-        for (const ins of existingInscripcions) {
-          const insEmail = (ins.emailContactoPareja || ins.c1Email || ins.c2Email || '').trim().toLowerCase();
-          if (insEmail !== myEmail) continue;
-
-          const insC1 = `${norm(ins.c1Nom || '')} ${norm(ins.c1Cognoms || '')}`;
-          const insC2 = `${norm(ins.c2Nom || '')} ${norm(ins.c2Cognoms || '')}`;
-
-          // Check if BOTH members match under the same email (Point 5)
-          if (
-            (myC1 === insC1 && myC2 === insC2) ||
-            (myC1 === insC2 && myC2 === insC1)
-          ) {
-            coupleAlreadyRegistered = true;
-            break;
-          }
-        }
-
-        if (coupleAlreadyRegistered) {
-          const dupMsg = language === 'ca'
-            ? "⚠️ Aquesta parella ja està inscrita amb aquest correu electrònic! Si necessiteu fer canvis o no heu rebut el comprovant, contacteu amb secretaria."
-            : "⚠️ ¡Esta pareja ya está inscrita con este correo electrónico! Si necesitáis realizar cambios o no habéis recibido el comprobante, contactad con secretaría.";
-          tempErrors.duplicateGlobal = dupMsg;
-          alert(dupMsg);
-        }
-      }
-    } catch (e) {
-      console.error("Error checking duplicates:", e);
-    }
+    // Duplicate check is enforced on submit by /api/inscriptions?action=create filtered by email
 
     setErrors(tempErrors);
     return Object.keys(tempErrors).length === 0;

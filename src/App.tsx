@@ -59,8 +59,8 @@ import {
   supabase,
   isSupabaseConfigured, 
   getSupabaseSetting, 
+  preloadSupabaseSettings,
   saveSupabaseSetting, 
-  getSupabaseInscripciones, 
   getSupabaseInscripcionesResult,
   saveSupabaseInscripcion, 
   updateSupabaseInscripcion,
@@ -284,11 +284,17 @@ export default function App() {
       (async () => {
         try {
           if (isSupabaseConfigured) {
+            await preloadSupabaseSettings([
+              'tast_portada_config_2026',
+              'categoria_adulta_estat',
+              'categoria_juvenil_estat',
+              'tast_config_2026'
+            ], true);
             const [dbPortada, adultStatus, juvenilStatus, dbConfig] = await Promise.all([
-              getSupabaseSetting<PortadaConfig | null>('tast_portada_config_2026', null, true),
-              getSupabaseSetting<string | null>('categoria_adulta_estat', null, true),
-              getSupabaseSetting<string | null>('categoria_juvenil_estat', null, true),
-              getSupabaseSetting<SistemaConfig | null>('tast_config_2026', null, true),
+              getSupabaseSetting<PortadaConfig | null>('tast_portada_config_2026', null, false),
+              getSupabaseSetting<string | null>('categoria_adulta_estat', null, false),
+              getSupabaseSetting<string | null>('categoria_juvenil_estat', null, false),
+              getSupabaseSetting<SistemaConfig | null>('tast_config_2026', null, false),
             ]);
             if (dbPortada) {
               const validated = ensureValidPortadaConfig(dbPortada, activeYear);
@@ -413,7 +419,25 @@ export default function App() {
     async function loadAllFromDatabase() {
       if (isSupabaseConfigured) {
         try {
-          // 1. Fetch Global Config & Category Statuses
+          // 0. Single batched preload of all public app & form settings (cached 5 min in sessionStorage)
+          await preloadSupabaseSettings([
+            'tast_config_2026',
+            'categoria_adulta_estat',
+            'categoria_juvenil_estat',
+            'tast_portada_config_2026',
+            'tast_noticies_2026',
+            'tast_email_logo',
+            'tast_secretaria_hours_ca',
+            'tast_secretaria_hours_es',
+            'tast_nom_esdeveniment',
+            'tast_direccio_esdeveniment',
+            'categoria_adulta_desc_ca',
+            'categoria_adulta_desc_es',
+            'categoria_juvenil_desc_ca',
+            'categoria_juvenil_desc_es',
+          ], false);
+
+          // 1. Fetch Global Config & Category Statuses (from cache populated above)
           const [dbConfig, adultStatus, juvenilStatus] = await Promise.all([
             getSupabaseSetting<SistemaConfig | null>('tast_config_2026', null),
             getSupabaseSetting<string | null>('categoria_adulta_estat', null),
@@ -680,7 +704,7 @@ export default function App() {
     }
 
     loadInscripcions().catch(err => console.error("Unhandled error in loadInscripcions:", err));
-  }, [isAdminLoggedIn, view]);
+  }, [isAdminLoggedIn]);
 
   const handleRefreshInscripcions = async (): Promise<number> => {
     setIsLoadingInscripcions(true);
@@ -876,12 +900,13 @@ export default function App() {
 
     if (isSupabaseConfigured) {
       try {
-        const dbStatus = await getSupabaseSetting<string>(specificKey, '', true);
+        await preloadSupabaseSettings([specificKey, 'estat_inscripcio_global'], false);
+        const dbStatus = await getSupabaseSetting<string>(specificKey, '', false);
         if (dbStatus && dbStatus.trim()) {
           categoryStatus = dbStatus.trim();
         } else {
           // Fallback to global setting if category-specific key does not exist
-          const globalDbStatus = await getSupabaseSetting<string>('estat_inscripcio_global', '', true);
+          const globalDbStatus = await getSupabaseSetting<string>('estat_inscripcio_global', '', false);
           if (globalDbStatus && globalDbStatus.trim()) {
             categoryStatus = globalDbStatus.trim();
           }
@@ -913,16 +938,6 @@ export default function App() {
     const categoryStatus = await getEstatInscripcioGlobalFromDatabase(newReg.categoria);
     newReg.estatInscripcio = categoryStatus;
     newReg.llistaEspera = categoryStatus === 'llista_espera';
-
-    // 2. Fetch all latest inscriptions to calculate global position sequentially
-    let latestInscripcions: Inscripcio[] = [];
-    if (isSupabaseConfigured) {
-      try {
-        latestInscripcions = await getSupabaseInscripciones();
-      } catch (err) {
-        console.error("Error fetching dynamic registrations from Supabase:", err);
-      }
-    }
 
     // Do NOT calculate or send codiSeguiment or posicio_global upon creation (Point 4).
     // The database triggers assign them on INSERT; we read what the database returns.

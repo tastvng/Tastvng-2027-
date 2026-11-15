@@ -37,6 +37,7 @@ import { fetchSistemaConfig, saveSistemaConfigItem, supabase, isSupabaseConfigur
 import { AdminStaffManagement } from './AdminStaffManagement';
 import { BlocPreguntaCard } from './admin/BlocPreguntaCard';
 import { isOrphanCondition, hasConditionCycle, detectAnyConditionCycle } from '../utils/questionVisibility';
+import { uploadImageToPortadaBucket } from '../utils/storageMedia';
 
 interface AdminConfigProps {
   config: SistemaConfig;
@@ -751,13 +752,26 @@ function syncEsmorzars_(ss, payload) {
     }
   };
 
-  const processFile = (file: File) => {
+  const processFile = async (file: File) => {
     if (!file) return;
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      setLogoImgUrl(reader.result as string);
-    };
-    reader.readAsDataURL(file);
+    if (!file.type.startsWith('image/')) {
+      alert(language === 'ca' ? "El fitxer ha de ser una imatge." : "El archivo debe ser una imagen.");
+      return;
+    }
+    try {
+      const { publicUrl } = await uploadImageToPortadaBucket(file, {
+        folder: 'logos',
+        maxWidth: 400,
+        quality: 0.8
+      });
+      setLogoImgUrl(publicUrl);
+    } catch (err: any) {
+      console.error("Error pujant logo a Storage:", err);
+      alert(language === 'ca'
+        ? `Error pujant el logo a Storage: ${err?.message || 'Error desconegut'}`
+        : `Error subiendo el logo a Storage: ${err?.message || 'Error desconocido'}`
+      );
+    }
   };
 
   const handleDrop = (e: React.DragEvent) => {

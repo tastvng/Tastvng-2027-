@@ -638,6 +638,8 @@ export default function PersonalizationPanel({ onAddLog }: PersonalizationPanelP
                           description={field.description}
                           onChange={(v) => updateConfig(key, field.id, v)}
                           required={field.required}
+                          maxWidth={field.id === 'logo' ? 400 : 1600}
+                          storageFolder={field.id === 'logo' ? 'logos' : 'banners'}
                         />
                       )}
                     </div>

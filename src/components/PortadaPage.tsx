@@ -168,8 +168,9 @@ export default function PortadaPage({
     // Ask Supabase directly for live values at mount time to populate empty incognito caches & heal DB structure
     async function loadLiveSupabaseAssets() {
       try {
-        const { getSupabaseSetting, saveSupabaseSetting, isSupabaseConfigured } = await import('../supabaseClient');
+        const { preloadSupabaseSettings, getSupabaseSetting, saveSupabaseSetting, isSupabaseConfigured } = await import('../supabaseClient');
         if (isSupabaseConfigured) {
+          await preloadSupabaseSettings(['tast_email_logo', 'tast_portada_config_2026'], false);
           const liveLogo = await getSupabaseSetting<string>('tast_email_logo', '');
           if (liveLogo) {
             localStorage.setItem('tast_email_logo', liveLogo);

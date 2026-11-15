@@ -219,9 +219,12 @@ export default async function emailHandler(req: any, res: any) {
       const supabase = createClient(supabaseUrl, serviceRoleKey);
       const { data: rows, error: qErr } = await supabase
         .from('inscripciones')
-        .select('id, codiSeguiment, respostesCuestionari')
+        .select('id, codiSeguiment, mailEnviat:respostesCuestionari->mailEnviat, mailEstat:respostesCuestionari->>mailEstat, estatCorreu:respostesCuestionari->>estatCorreu')
+        .not('codiSeguiment', 'is', null)
+        .neq('codiSeguiment', '')
+        .or('respostesCuestionari.is.null,respostesCuestionari->>mailEstat.is.null,respostesCuestionari->>mailEstat.neq.enviat')
         .order('creadoEn', { ascending: false })
-        .limit(100);
+        .limit(20);
 
       if (qErr) {
         return res.status(500).json({ ok: false, error: qErr.message });
@@ -230,10 +233,7 @@ export default async function emailHandler(req: any, res: any) {
       const pendingRows = (rows || []).filter((r: any) => {
         const code = (r.codiSeguiment || '').trim();
         if (!code) return false;
-        const resp = typeof r.respostesCuestionari === 'object' && r.respostesCuestionari
-          ? r.respostesCuestionari
-          : (typeof r.respostesCuestionari === 'string' ? JSON.parse(r.respostesCuestionari || '{}') : {});
-        const isEnviat = (r as any).mailEnviat === true || resp.mailEnviat === true || resp.mailEstat === 'enviat' || resp.estatCorreu === 'enviat';
+        const isEnviat = r.mailEnviat === true || r.mailEnviat === 'true' || r.mailEstat === 'enviat' || r.estatCorreu === 'enviat';
         return !isEnviat;
       });
 
@@ -335,8 +335,9 @@ export default async function emailHandler(req: any, res: any) {
           const posicio = ins.posicio_global;
           const contactPhone = ((ins as any).telefonContactoPareja || ins.c1Telefon || ins.c2Telefon || rawResp.telefonContactoPareja || '').trim();
 
-            // Load configuration and preguntes from Supabase
+            // Load configuration, email logo, and preguntes from Supabase
             let config: any = null;
+            let emailLogoUrl = '';
             try {
               const { data: pregRows, error: pregErr } = await supabase
                 .from('preguntes')
@@ -397,13 +398,22 @@ export default async function emailHandler(req: any, res: any) {
 
               let dbConfigVal: any = null;
               try {
-                const { data: stRow } = await supabase
+                const { data: stRows } = await supabase
                   .from('settings')
-                  .select('value')
-                  .eq('key', 'tast_config_2026')
-                  .maybeSingle();
-                if (stRow?.value) {
-                  dbConfigVal = typeof stRow.value === 'string' ? JSON.parse(stRow.value) : stRow.value;
+                  .select('key, value')
+                  .in('key', ['tast_config_2026', 'tast_email_logo']);
+                for (const stRow of stRows || []) {
+                  if (stRow.key === 'tast_config_2026' && stRow.value) {
+                    dbConfigVal = typeof stRow.value === 'string' ? JSON.parse(stRow.value) : stRow.value;
+                  } else if (stRow.key === 'tast_email_logo' && stRow.value) {
+                    const rawLogo = typeof stRow.value === 'string' ? stRow.value.trim() : '';
+                    if (/^https?:\/\//i.test(rawLogo)) {
+                      emailLogoUrl = rawLogo;
+                    }
+                  }
+                }
+                if (!emailLogoUrl && dbConfigVal?.logoImgUrl && /^https?:\/\//i.test(String(dbConfigVal.logoImgUrl))) {
+                  emailLogoUrl = String(dbConfigVal.logoImgUrl).trim();
                 }
               } catch {}
 
@@ -463,9 +473,10 @@ export default async function emailHandler(req: any, res: any) {
             html = `
               <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 620px; margin: 0 auto; padding: 32px 24px; border: 1px solid #e2e4e8; border-radius: 24px; background-color: #ffffff; color: #111115;">
                 <div style="text-align: center; margin-bottom: 25px;">
-                  <span style="background-color: #ff0090; color: #ffffff; padding: 10px 24px; font-size: 13px; font-weight: bold; border-radius: 50px; letter-spacing: 1px; display: inline-block; text-transform: uppercase;">
-                    ASSOCIACIÓ CULTURAL EL TAST
-                  </span>
+                  ${emailLogoUrl
+                    ? `<img src="${emailLogoUrl}" alt="Associació Cultural El Tast" style="max-height: 80px; max-width: 240px; height: auto; display: inline-block; margin-bottom: 10px;" />`
+                    : `<span style="background-color: #ff0090; color: #ffffff; padding: 10px 24px; font-size: 13px; font-weight: bold; border-radius: 50px; letter-spacing: 1px; display: inline-block; text-transform: uppercase;">ASSOCIACIÓ CULTURAL EL TAST</span>`
+                  }
                 </div>
                 ${correctionBannerHtml}
                 <div style="text-align: center; margin-bottom: 24px;">

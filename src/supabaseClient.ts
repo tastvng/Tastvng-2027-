@@ -125,16 +125,108 @@ Access Token: ${session?.access_token ? 'Present' : 'Absent'}
   }
 }
 
-// In-memory cache to prevent duplicate settings queries during application lifecycle
-const settingCache = new Map<string, any>();
-let isSettingCacheInitialized = false;
+// In-memory & sessionStorage TTL cache (5 minutes) to minimize settings & sistema_config egress
+const SETTINGS_CACHE_TTL_MS = 5 * 60 * 1000;
+const SETTINGS_SESSION_STORAGE_KEY = 'tast_settings_ttl_cache_v1';
+const SISTEMA_CONFIG_SESSION_KEY = 'tast_sistema_config_ttl_cache_v1';
+
+interface CachedSettingEntry {
+  value: any;
+  expiresAt: number;
+}
+
+const settingCache = new Map<string, CachedSettingEntry>();
+const NOT_FOUND_MARKER = '__TAST_SETTING_NOT_FOUND__';
 
 let hasKeyColumn: boolean | null = null;
+let sistemaConfigCache: { items: SistemaConfigItem[]; expiresAt: number } | null = null;
+
+function hydrateSettingCacheFromSessionStorage(): void {
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    const raw = sessionStorage.getItem(SETTINGS_SESSION_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return;
+    const now = Date.now();
+    for (const [k, entry] of Object.entries<any>(parsed)) {
+      if (entry && typeof entry.expiresAt === 'number' && entry.expiresAt > now) {
+        settingCache.set(k, { value: entry.value, expiresAt: entry.expiresAt });
+      }
+    }
+  } catch {
+    // ignore corrupted sessionStorage
+  }
+}
+
+function persistSettingCacheToSessionStorage(): void {
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    const now = Date.now();
+    const obj: Record<string, CachedSettingEntry> = {};
+    for (const [k, entry] of settingCache.entries()) {
+      if (entry.expiresAt <= now) continue;
+      // Avoid blowing sessionStorage quota with legacy unmigrated huge base64 rows (>120 KB)
+      const serializedSize = typeof entry.value === 'string'
+        ? entry.value.length
+        : JSON.stringify(entry.value ?? null).length;
+      if (serializedSize > 120000) continue;
+      obj[k] = entry;
+    }
+    sessionStorage.setItem(SETTINGS_SESSION_STORAGE_KEY, JSON.stringify(obj));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+hydrateSettingCacheFromSessionStorage();
+
+function getValidCachedSetting(key: string): { hit: boolean; value: any } {
+  const entry = settingCache.get(key);
+  if (entry && Date.now() < entry.expiresAt) {
+    return { hit: true, value: entry.value };
+  }
+  if (entry) {
+    settingCache.delete(key);
+  }
+  return { hit: false, value: undefined };
+}
+
+function setCachedSetting(key: string, value: any): void {
+  settingCache.set(key, {
+    value,
+    expiresAt: Date.now() + SETTINGS_CACHE_TTL_MS
+  });
+  persistSettingCacheToSessionStorage();
+}
+
+function parseSettingPayload(row: any): any {
+  let configPayload = row.value !== undefined ? row.value
+    : row.config !== undefined ? row.config
+    : row.settings !== undefined ? row.settings
+    : null;
+
+  if (typeof configPayload === 'string') {
+    const t = configPayload.trim();
+    if ((t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'))) {
+      try {
+        configPayload = JSON.parse(configPayload);
+      } catch {
+        // Keep string
+      }
+    }
+  }
+  return configPayload;
+}
 
 async function checkKeyColumnExists(): Promise<boolean> {
   if (hasKeyColumn !== null) return hasKeyColumn;
-  if (!supabase) return false;
+  if (!supabase) return true;
   try {
+    const cachedCol = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('tast_settings_key_col') : null;
+    if (cachedCol === 'key') { hasKeyColumn = true; return true; }
+    if (cachedCol === 'id') { hasKeyColumn = false; return false; }
+
     const { error } = await supabase
       .from('settings')
       .select('key')
@@ -142,93 +234,108 @@ async function checkKeyColumnExists(): Promise<boolean> {
     if (error) {
       if (error.code === '42703' || error.message?.includes('column') || error.message?.includes('does not exist')) {
         hasKeyColumn = false;
+        try { sessionStorage.setItem('tast_settings_key_col', 'id'); } catch {}
         return false;
       }
       if (error.code === '42P01') {
-        // Table does not exist yet
         return false;
       }
-      return false;
+      return true;
     }
     hasKeyColumn = true;
+    try { sessionStorage.setItem('tast_settings_key_col', 'key'); } catch {}
     return true;
-  } catch (e) {
-    return false;
+  } catch {
+    return true;
   }
 }
 
 /**
- * Generic getter function for any setting in Supabase.
- * Supports adaptive schema formats where columns are named 'id' or 'key' 
- * and payloads are named 'value', 'config' or 'settings'.
+ * Batch-preloads a fixed list of setting keys using .in() in a single request
+ * (selecting only key + value columns, never select('*')) and caches with 5-minute TTL.
+ */
+export async function preloadSupabaseSettings(keys: string[], bypassCache: boolean = false): Promise<void> {
+  if (!supabase || !Array.isArray(keys) || keys.length === 0) return;
+
+  const uniqueKeys = Array.from(new Set(keys.filter(Boolean)));
+  const missingKeys = bypassCache
+    ? uniqueKeys
+    : uniqueKeys.filter((k) => !getValidCachedSetting(k).hit);
+
+  if (missingKeys.length === 0) return;
+
+  try {
+    const keyCol = (await checkKeyColumnExists()) ? 'key' : 'id';
+    const { data, error } = await supabase
+      .from('settings')
+      .select(`${keyCol}, value`)
+      .in(keyCol, missingKeys);
+
+    if (error) {
+      console.warn(`Warning batch-preloading settings from Supabase:`, error.message || error);
+      return;
+    }
+
+    const foundKeys = new Set<string>();
+    for (const row of data || []) {
+      const rowKey = row[keyCol];
+      if (rowKey !== undefined && rowKey !== null) {
+        const kStr = String(rowKey);
+        foundKeys.add(kStr);
+        setCachedSetting(kStr, parseSettingPayload(row));
+      }
+    }
+
+    // Mark keys absent in DB so we don't repeatedly miss-query them within the TTL window
+    for (const k of missingKeys) {
+      if (!foundKeys.has(k)) {
+        setCachedSetting(k, NOT_FOUND_MARKER);
+      }
+    }
+  } catch (err) {
+    console.warn(`Exception batch-preloading settings:`, err);
+  }
+}
+
+/**
+ * Targeted getter for a single setting key in Supabase (NO select('*')).
+ * Uses in-memory + sessionStorage cache with 5-minute TTL.
  */
 export async function getSupabaseSetting<T>(key: string, defaultValue: T, bypassCache: boolean = false): Promise<T> {
+  if (!bypassCache) {
+    const cached = getValidCachedSetting(key);
+    if (cached.hit) {
+      return cached.value === NOT_FOUND_MARKER ? defaultValue : (cached.value as T);
+    }
+  }
+
   if (!supabase) {
     return defaultValue;
   }
 
-  // Check memory cache first to completely eliminate redundant fetches
-  if (settingCache.has(key) && !bypassCache) {
-    return settingCache.get(key) as T;
-  }
-
-  if (isSettingCacheInitialized && !bypassCache) {
-    // Cache has been initialized and the key was not found. Cache and return default.
-    settingCache.set(key, defaultValue);
-    return defaultValue;
-  }
-  
   try {
-    // Safe multi-column schema-agnostic fetch: Query all rows once, then index by either key or id in memory.
-    // This avoids throwing a 400 error in Supabase if we queried .eq('key') but the column is 'id', or vice versa.
+    const keyCol = (await checkKeyColumnExists()) ? 'key' : 'id';
     const { data, error } = await supabase
       .from('settings')
-      .select('*');
-      
+      .select(`${keyCol}, value`)
+      .eq(keyCol, key)
+      .maybeSingle();
+
     if (error) {
-      console.warn(`Warning reading settings table from Supabase:`, error.message || error);
+      console.warn(`Warning reading setting [${key}] from Supabase:`, error.message || error);
       return defaultValue;
     }
-    
-    if (data && data.length > 0) {
-      // Determine if the key column exists directly from rows
-      hasKeyColumn = data[0].key !== undefined;
 
-      for (const row of data) {
-        const rowKey = row.key !== undefined ? row.key : row.id;
-        if (rowKey !== undefined && rowKey !== null) {
-          let configPayload = row.value !== undefined ? row.value 
-                          : row.config !== undefined ? row.config 
-                          : row.settings !== undefined ? row.settings 
-                          : row;
-          
-          if (typeof configPayload === 'string') {
-            try {
-              configPayload = JSON.parse(configPayload);
-            } catch(e) {
-              // Not double-serialized
-            }
-          }
-          settingCache.set(String(rowKey), configPayload);
-        }
-      }
+    if (data) {
+      const payload = parseSettingPayload(data);
+      setCachedSetting(key, payload);
+      return (payload !== null && payload !== undefined) ? (payload as T) : defaultValue;
     }
 
-    if (!bypassCache) {
-      isSettingCacheInitialized = true;
-    }
-
-    if (settingCache.has(key)) {
-      return settingCache.get(key) as T;
-    }
-    
-    // Cache the default value if the key does not exist yet to prevent repeated DB misses
-    if (!bypassCache) {
-      settingCache.set(key, defaultValue);
-    }
+    setCachedSetting(key, NOT_FOUND_MARKER);
     return defaultValue;
   } catch (err) {
-    console.warn(`Exception fetching settings from Supabase/Settings for key [${key}]:`, err);
+    console.warn(`Exception fetching setting [${key}] from Supabase:`, err);
     return defaultValue;
   }
 }
@@ -238,6 +345,9 @@ export async function getSupabaseSetting<T>(key: string, defaultValue: T, bypass
  * Adaptive Column Mapping is done automatically.
  */
 export async function saveSupabaseSetting(key: string, value: any): Promise<boolean> {
+  // Always update in-memory and sessionStorage cache immediately
+  setCachedSetting(key, value);
+
   if (!supabase) {
     return false;
   }
@@ -246,9 +356,6 @@ export async function saveSupabaseSetting(key: string, value: any): Promise<bool
   await logSupabaseWriteDiagnostic('settings', `UPSERT (key: ${key})`);
 
   try {
-    // Update/invalidate memory cache first so all consecutive reads see the fresh value
-    settingCache.set(key, value);
-
     // Remedy 3: Formatter guard - serialize object/array, keep string plain
     const normalizedValue = typeof value === 'object' && value !== null
       ? JSON.stringify(value)
@@ -262,14 +369,11 @@ export async function saveSupabaseSetting(key: string, value: any): Promise<bool
 
     if (keyExistsInTable) {
       upsertPayload.key = key;
-      // If we have a 'key' column, and the string key is purely numeric, we can also pass it as 'id' to be safe.
-      // If it's non-numeric, we MUST NOT pass 'id: key' because id is likely a bigint PK.
       if (isNumericKey) {
         upsertPayload.id = parseInt(key, 10);
       }
       upsertOptions.onConflict = 'key';
     } else {
-      // No key column exists, so we must be using 'id' as the text primary key column.
       upsertPayload.id = key;
     }
 
@@ -342,7 +446,8 @@ export async function getEstatCategoriaFromDatabase(categoria?: string): Promise
 
   if (supabase) {
     try {
-      const val = await getSupabaseSetting<string | null>(specificKey, null, true);
+      await preloadSupabaseSettings([specificKey, 'tast_config_2026', 'estat_inscripcio_global'], false);
+      const val = await getSupabaseSetting<string | null>(specificKey, null, false);
       if (val && typeof val === 'string') {
         const clean = val.trim().toLowerCase();
         if (clean === 'obertes' || clean === 'espera' || clean === 'tancades') return clean;
@@ -902,12 +1007,15 @@ export async function saveSupabaseInscripcion(ins: Inscripcio): Promise<SaveInsc
 
     // Check if another inscription already exists with same email and same two members (Point 5)
     try {
-      const { data: existingRows } = await insertClient
-        .from(tableName)
-        .select('c1Nom, c1Cognoms, c2Nom, c2Cognoms, emailContactoPareja, c1Email, c2Email');
-
       const norm = (s: string) => (s || '').trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, ' ');
       const myEmail = contactEmail.toLowerCase();
+      const safeEmailFilter = myEmail.replace(/["\\(),]/g, '');
+
+      const { data: existingRows } = await insertClient
+        .from(tableName)
+        .select('c1Nom, c1Cognoms, c2Nom, c2Cognoms, c1Email, c2Email')
+        .or(`c1Email.ilike."${safeEmailFilter}",c2Email.ilike."${safeEmailFilter}"`);
+
       const myC1 = `${norm(ins.c1Nom)} ${norm(ins.c1Cognoms)}`;
       const myC2 = `${norm(ins.c2Nom)} ${norm(ins.c2Cognoms)}`;
 
@@ -1310,9 +1418,14 @@ export async function checkCurrentUserIsAdmin(userId?: string): Promise<boolean>
   }
 }
 
+// In-memory cache of signed DNI URLs (valid for 50 minutes, inside the 60-minute signature TTL)
+const dniSignedUrlCache = new Map<string, { url: string; expiresAt: number }>();
+const DNI_URL_CACHE_TTL_MS = 50 * 60 * 1000;
+
 /**
  * Resolves a signed URL for a protected DNI stored in the private 'dnis' bucket.
  * Uses server-side endpoint with service role credentials first, with fallback to client SDK.
+ * Caches signed URLs in memory while valid (50 min) to avoid redundant re-signing egress.
  */
 export async function getDniSignedUrl(pathOrUrl: string): Promise<string> {
   if (!pathOrUrl || typeof pathOrUrl !== 'string') return '';
@@ -1331,6 +1444,16 @@ export async function getDniSignedUrl(pathOrUrl: string): Promise<string> {
     }
   }
 
+  const cleanPath = trimmed
+    .replace(/^https?:\/\/[^/]+\/storage\/v1\/object\/(?:public|sign)\/dnis\//, '')
+    .replace(/^storage:\/\/dnis\//, '')
+    .replace(/^dnis\//, '');
+
+  const cached = dniSignedUrlCache.get(cleanPath);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.url;
+  }
+
   // 1. Try server endpoint first (uses service role, generates secure 1-hour signed URL)
   try {
     const adminToken = await getAdminAccessToken();
@@ -1346,22 +1469,26 @@ export async function getDniSignedUrl(pathOrUrl: string): Promise<string> {
     if (res.ok) {
       const json = await res.json();
       if (json && json.ok && json.signedUrl) {
+        dniSignedUrlCache.set(cleanPath, {
+          url: json.signedUrl,
+          expiresAt: Date.now() + DNI_URL_CACHE_TTL_MS
+        });
         return json.signedUrl;
       }
     }
-  } catch (e) {
+  } catch {
     // fallback to client SDK
   }
 
   // 2. Client SDK fallback
   if (supabase) {
     try {
-      const cleanPath = trimmed
-        .replace(/^https?:\/\/[^/]+\/storage\/v1\/object\/(?:public|sign)\/dnis\//, '')
-        .replace(/^storage:\/\/dnis\//, '')
-        .replace(/^dnis\//, '');
       const { data, error } = await supabase.storage.from('dnis').createSignedUrl(cleanPath, 3600);
       if (!error && data?.signedUrl) {
+        dniSignedUrlCache.set(cleanPath, {
+          url: data.signedUrl,
+          expiresAt: Date.now() + DNI_URL_CACHE_TTL_MS
+        });
         return data.signedUrl;
       }
     } catch (e) {
@@ -1378,8 +1505,8 @@ export interface SistemaConfigItem {
 }
 
 /**
- * Fetches all configuration records from the 'sistema_config' table.
- * Falls back to local storage and default entries.
+ * Fetches configuration records from the 'sistema_config' table selecting only needed columns
+ * (never select('*')) and caches in memory + sessionStorage with 5-minute TTL.
  */
 export async function fetchSistemaConfig(): Promise<SistemaConfigItem[]> {
   const sanitizeCategoryText = (key: string, fallback: string): string => {
@@ -1419,12 +1546,32 @@ export async function fetchSistemaConfig(): Promise<SistemaConfigItem[]> {
     },
   ];
 
+  const now = Date.now();
+  if (sistemaConfigCache && now < sistemaConfigCache.expiresAt) {
+    return sistemaConfigCache.items;
+  }
+
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      const cachedRaw = sessionStorage.getItem(SISTEMA_CONFIG_SESSION_KEY);
+      if (cachedRaw) {
+        const parsed = JSON.parse(cachedRaw);
+        if (parsed && typeof parsed.expiresAt === 'number' && parsed.expiresAt > now && Array.isArray(parsed.items)) {
+          sistemaConfigCache = { items: parsed.items, expiresAt: parsed.expiresAt };
+          return parsed.items;
+        }
+      }
+    } catch {}
+  }
+
   if (!supabase) {
     return defaults;
   }
 
   try {
-    const { data, error } = await supabase.from('sistema_config').select('*');
+    const { data, error } = await supabase
+      .from('sistema_config')
+      .select('clau, valor, key, value');
     if (!error && data && data.length > 0) {
       const items: SistemaConfigItem[] = data.map((row: any) => {
         const clau = row.clau || row.key;
@@ -1434,6 +1581,11 @@ export async function fetchSistemaConfig(): Promise<SistemaConfigItem[]> {
         }
         return { clau, valor };
       });
+      const expiresAt = Date.now() + SETTINGS_CACHE_TTL_MS;
+      sistemaConfigCache = { items, expiresAt };
+      try {
+        sessionStorage.setItem(SISTEMA_CONFIG_SESSION_KEY, JSON.stringify({ items, expiresAt }));
+      } catch {}
       return items;
     }
   } catch (err) {
@@ -1448,6 +1600,10 @@ export async function fetchSistemaConfig(): Promise<SistemaConfigItem[]> {
  */
 export async function saveSistemaConfigItem(clau: string, valor: any): Promise<boolean> {
   try {
+    // Invalidate sistema_config TTL cache so subsequent reads see fresh data
+    sistemaConfigCache = null;
+    try { sessionStorage.removeItem(SISTEMA_CONFIG_SESSION_KEY); } catch {}
+
     if (typeof valor === 'object' && valor !== null && valor.text) {
       localStorage.setItem(clau, valor.text);
     } else if (typeof valor === 'object' && valor !== null && valor.opcional !== undefined) {
@@ -1493,47 +1649,44 @@ export async function saveSistemaConfigItem(clau: string, valor: any): Promise<b
 
 /**
  * Reads the dress code video URL strictly from Supabase ('sistema_config' or 'settings' table)
- * or localStorage, without any obsolete mock/hardcoded fallback.
+ * selecting only the matching key and caching with 5-minute TTL.
  */
 export async function getCodigoVestimentaUrl(bypassCache: boolean = false): Promise<string> {
-  // Check memory cache first unless bypass requested
-  if (!bypassCache && settingCache.has('codigo_vestimenta_url')) {
-    return settingCache.get('codigo_vestimenta_url') || '';
+  if (!bypassCache) {
+    const cached = getValidCachedSetting('codigo_vestimenta_url');
+    if (cached.hit && cached.value !== NOT_FOUND_MARKER) {
+      return cached.value || '';
+    }
   }
 
   let url = '';
 
-  // 1. Try 'sistema_config' table first
+  // 1. Try 'sistema_config' table first (targeted filter, no select('*'))
   if (supabase) {
     try {
       const { data, error } = await supabase
         .from('sistema_config')
-        .select('*');
+        .select('clau, valor, key, value')
+        .or('clau.eq.codigo_vestimenta_url,key.eq.codigo_vestimenta_url');
 
       if (!error && data && data.length > 0) {
-        const row = data.find((r: any) =>
-          r.clau === 'codigo_vestimenta_url' ||
-          r.key === 'codigo_vestimenta_url' ||
-          r.id === 'codigo_vestimenta_url'
-        );
-        if (row) {
-          let val = row.valor !== undefined ? row.valor : row.value;
-          if (typeof val === 'string') {
-            try {
-              const parsed = JSON.parse(val);
-              if (typeof parsed === 'string') val = parsed;
-              else if (parsed && typeof parsed === 'object') {
-                val = parsed.url || parsed.text || parsed.valor || parsed.value || val;
-              }
-            } catch {
-              // plain string
+        const row = data[0];
+        let val = row.valor !== undefined ? row.valor : row.value;
+        if (typeof val === 'string') {
+          try {
+            const parsed = JSON.parse(val);
+            if (typeof parsed === 'string') val = parsed;
+            else if (parsed && typeof parsed === 'object') {
+              val = parsed.url || parsed.text || parsed.valor || parsed.value || val;
             }
-          } else if (val && typeof val === 'object') {
-            val = val.url || val.text || val.valor || val.value || '';
+          } catch {
+            // plain string
           }
-          if (typeof val === 'string' && val.trim()) {
-            url = val.trim();
-          }
+        } else if (val && typeof val === 'object') {
+          val = val.url || val.text || val.valor || val.value || '';
+        }
+        if (typeof val === 'string' && val.trim()) {
+          url = val.trim();
         }
       }
     } catch (err) {
@@ -1544,7 +1697,7 @@ export async function getCodigoVestimentaUrl(bypassCache: boolean = false): Prom
   // 2. Try 'settings' table if not found yet
   if (!url && supabase) {
     try {
-      const settingVal = await getSupabaseSetting<any>('codigo_vestimenta_url', '', true);
+      const settingVal = await getSupabaseSetting<any>('codigo_vestimenta_url', '', bypassCache);
       if (typeof settingVal === 'string' && settingVal.trim()) {
         url = settingVal.trim();
       } else if (settingVal && typeof settingVal === 'object') {
@@ -1574,18 +1727,17 @@ export async function getCodigoVestimentaUrl(bypassCache: boolean = false): Prom
     } catch {}
   }
 
-  // If found anywhere, synchronize to localStorage and settingCache
+  // If found anywhere, synchronize to localStorage and TTL cache
   if (url) {
     try {
       if (typeof localStorage !== 'undefined') {
         localStorage.setItem('codigo_vestimenta_url', url);
       }
     } catch {}
-    settingCache.set('codigo_vestimenta_url', url);
+    setCachedSetting('codigo_vestimenta_url', url);
   } else {
-    // Official verified Vimeo URL for dress code video
     url = 'https://vimeo.com/1207785599';
-    settingCache.set('codigo_vestimenta_url', url);
+    setCachedSetting('codigo_vestimenta_url', url);
   }
 
   return url;
@@ -1598,8 +1750,10 @@ export async function getCodigoVestimentaUrl(bypassCache: boolean = false): Prom
 export async function saveCodigoVestimentaUrl(url: string): Promise<boolean> {
   const trimmed = (url || '').trim();
 
-  // 1. Always update memory cache immediately
-  settingCache.set('codigo_vestimenta_url', trimmed);
+  // 1. Always update TTL cache immediately
+  setCachedSetting('codigo_vestimenta_url', trimmed);
+  sistemaConfigCache = null;
+  try { sessionStorage.removeItem(SISTEMA_CONFIG_SESSION_KEY); } catch {}
 
   // 2. Always update localStorage immediately
   try {
