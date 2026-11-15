@@ -453,43 +453,90 @@ export default async function inscriptionsHandler(req: any, res: any) {
         });
       }
 
-      // 3. Determine if waitlist or normal category
-      let isWaitlist = reg.estatInscripcio === 'llista_espera' ||
-                         reg.estatInscripcio === 'espera' ||
-                         reg.estat_inscripcio === 'espera' ||
-                         reg.estat_inscripcio === 'llista_espera' ||
-                         Boolean(reg.llistaEspera);
+      // 3. Authoritatively read category status & quota limit directly from settings (never trust client-sent status)
+      const statusKey = categoria === 'juvenil' ? 'categoria_juvenil_estat' : 'categoria_adulta_estat';
+      const limitKey = categoria === 'juvenil' ? 'categoria_juvenil_limit' : 'categoria_adulta_limit';
+
+      let serverCategoryStatus: 'obertes' | 'espera' | 'tancades' = 'obertes';
+      let catLimit = 0;
+
+      try {
+        const { data: settingRows, error: settingsErr } = await serverSupabase
+          .from('settings')
+          .select('key, value')
+          .in('key', [statusKey, limitKey, 'tast_config_2026', 'estat_inscripcio_global']);
+
+        if (settingsErr) {
+          console.warn("Notice reading category settings before insert:", settingsErr);
+        }
+
+        const getSettingVal = (k: string): any => {
+          const row = (settingRows || []).find((r: any) => r.key === k);
+          if (!row) return undefined;
+          let v = row.value;
+          if (typeof v === 'object' && v !== null && 'value' in v && Object.keys(v).length === 1) {
+            v = v.value;
+          }
+          if (typeof v === 'string') {
+            const t = v.trim();
+            if ((t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'))) {
+              try { return JSON.parse(t); } catch { /* keep string */ }
+            }
+          }
+          return v;
+        };
+
+        const normCatStatus = (raw: any): 'obertes' | 'espera' | 'tancades' | null => {
+          if (raw === null || raw === undefined) return null;
+          const clean = String(raw).trim().replace(/^"+|"+$/g, '').toLowerCase();
+          if (clean === 'espera' || clean === 'llista_espera') return 'espera';
+          if (clean === 'tancades' || clean === 'closed') return 'tancades';
+          if (clean === 'obertes' || clean === 'open') return 'obertes';
+          return null;
+        };
+
+        const sc = getSettingVal('tast_config_2026');
+        const resolvedStatus =
+          normCatStatus(getSettingVal(statusKey)) ??
+          normCatStatus(sc ? (categoria === 'juvenil' ? sc.estatInscripcionsJuvenil : sc.estatInscripcionsAdult) : null) ??
+          normCatStatus(getSettingVal('estat_inscripcio_global')) ??
+          normCatStatus(sc?.estatInscripcions) ??
+          'obertes';
+
+        serverCategoryStatus = resolvedStatus;
+
+        const rawLimit =
+          getSettingVal(limitKey) ??
+          (sc ? (categoria === 'juvenil' ? sc.categoriaJuvenilLimit : sc.categoriaAdultaLimit) : null);
+        catLimit = Math.max(0, parseInt(String(rawLimit ?? '0'), 10) || 0);
+      } catch (settingsReadErr) {
+        console.warn("Notice resolving category status/limit from settings:", settingsReadErr);
+      }
+
+      if (serverCategoryStatus === 'tancades' && !isAdminCaller) {
+        return res.status(403).json({
+          ok: false,
+          step: "validation",
+          error: "Les inscripcions per a aquesta categoria estan tancades.",
+          code: "INSCRIPTIONS_CLOSED"
+        });
+      }
+
+      let isWaitlist = serverCategoryStatus === 'espera';
 
       // Automatic Category Quota Check (Point 2):
       // If manual state was 'obertes', check if the category quota limit has been reached
-      let catLimit = 0;
-      if (!isWaitlist) {
+      if (!isWaitlist && catLimit > 0) {
         try {
-          const limitKey = categoria === 'juvenil' ? 'categoria_juvenil_limit' : 'categoria_adulta_limit';
-          const { data: limitRow } = await serverSupabase
-            .from('settings')
-            .select('value')
-            .eq('key', limitKey)
-            .maybeSingle();
+          const { count, error: cntErr } = await serverSupabase
+            .from('inscripciones')
+            .select('id', { count: 'exact', head: true })
+            .ilike('categoria', categoria === 'juvenil' ? '%juvenil%' : '%adult%')
+            .or('estat_inscripcio.is.null,estat_inscripcio.not.in.(espera,llista_espera)');
 
-          if (limitRow) {
-            const rawVal = (typeof limitRow.value === 'object' && limitRow.value !== null && 'value' in limitRow.value)
-              ? limitRow.value.value
-              : limitRow.value;
-            catLimit = Math.max(0, parseInt(String(rawVal ?? '0'), 10) || 0);
-          }
-
-          if (catLimit > 0) {
-            const { count, error: cntErr } = await serverSupabase
-              .from('inscripciones')
-              .select('id', { count: 'exact', head: true })
-              .ilike('categoria', categoria === 'juvenil' ? '%juvenil%' : '%adult%')
-              .or('estat_inscripcio.is.null,estat_inscripcio.not.in.(espera,llista_espera)');
-
-            if (!cntErr && typeof count === 'number' && count >= catLimit) {
-              console.log(`[CATEGORY_QUOTA_FULL] Category ${categoria} reached quota limit of ${catLimit} (current admitted: ${count}). Forcing waitlist.`);
-              isWaitlist = true;
-            }
+          if (!cntErr && typeof count === 'number' && count >= catLimit) {
+            console.log(`[CATEGORY_QUOTA_FULL] Category ${categoria} reached quota limit of ${catLimit} (current admitted: ${count}). Forcing waitlist.`);
+            isWaitlist = true;
           }
         } catch (limitErr) {
           console.warn("Notice checking category quota limit before insert:", limitErr);
@@ -582,7 +629,7 @@ export default async function inscriptionsHandler(req: any, res: any) {
         pagaments: isAdminCaller ? (Array.isArray(reg.pagaments) ? reg.pagaments : []) : [],
         estatDni: reg.estatDni || 'PENDENT',
         entregaMaterial: reg.entregaMaterial || 'PENDENT',
-        estat_inscripcio: isWaitlist ? 'espera' : (reg.estatInscripcio || reg.estat_inscripcio || 'obertes'),
+        estat_inscripcio: isWaitlist ? 'espera' : 'obertes',
         bandera: typeof reg.bandera === 'number' ? reg.bandera : 0,
         creadoEn: reg.creadoEn || nowIso,
         actualizadoEn: nowIso

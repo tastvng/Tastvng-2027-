@@ -900,15 +900,46 @@ export default function App() {
 
     if (isSupabaseConfigured) {
       try {
-        await preloadSupabaseSettings([specificKey, 'estat_inscripcio_global'], false);
-        const dbStatus = await getSupabaseSetting<string>(specificKey, '', false);
+        // Bypass 5-minute cache for tiny status & limit settings upon submission
+        await preloadSupabaseSettings([
+          'categoria_adulta_estat',
+          'categoria_juvenil_estat',
+          'categoria_adulta_limit',
+          'categoria_juvenil_limit',
+          'estat_inscripcio_global'
+        ], true);
+
+        const [dbStatus, adultLimitRaw, juvenilLimitRaw] = await Promise.all([
+          getSupabaseSetting<string>(specificKey, '', false),
+          getSupabaseSetting<any>('categoria_adulta_limit', null, false),
+          getSupabaseSetting<any>('categoria_juvenil_limit', null, false),
+        ]);
+
+        // Keep fresh limits in localStorage
+        try {
+          if (adultLimitRaw !== null && adultLimitRaw !== undefined) {
+            const parsedAdult = Math.max(0, parseInt(String(adultLimitRaw), 10) || 0);
+            localStorage.setItem('categoria_adulta_limit', String(parsedAdult));
+          }
+          if (juvenilLimitRaw !== null && juvenilLimitRaw !== undefined) {
+            const parsedJuvenil = Math.max(0, parseInt(String(juvenilLimitRaw), 10) || 0);
+            localStorage.setItem('categoria_juvenil_limit', String(parsedJuvenil));
+          }
+        } catch {}
+
         if (dbStatus && dbStatus.trim()) {
           categoryStatus = dbStatus.trim();
         } else {
-          // Fallback to global setting if category-specific key does not exist
-          const globalDbStatus = await getSupabaseSetting<string>('estat_inscripcio_global', '', false);
-          if (globalDbStatus && globalDbStatus.trim()) {
-            categoryStatus = globalDbStatus.trim();
+          const sc = await getSupabaseSetting<any>('tast_config_2026', null, true);
+          const scCatVal = sc ? (isJuvenil ? sc.estatInscripcionsJuvenil : sc.estatInscripcionsAdult) : null;
+          if (scCatVal && String(scCatVal).trim()) {
+            categoryStatus = String(scCatVal).trim();
+          } else {
+            // Fallback to global setting if category-specific key does not exist
+            const globalDbStatus = await getSupabaseSetting<string>('estat_inscripcio_global', '', false);
+            if (globalDbStatus && globalDbStatus.trim()) {
+              categoryStatus = globalDbStatus.trim();
+            }
           }
         }
       } catch (e) {
@@ -934,7 +965,7 @@ export default function App() {
   };
 
   const addRegistration = async (newReg: Inscripcio): Promise<{ ok: boolean; error?: string; code?: string; details?: any; hint?: string }> => {
-    // 1. Determine local registration status directly from category setting
+    // 1. Determine local registration status directly from category setting (bypassing 5-min cache)
     const categoryStatus = await getEstatInscripcioGlobalFromDatabase(newReg.categoria);
     newReg.estatInscripcio = categoryStatus;
     newReg.llistaEspera = categoryStatus === 'llista_espera';
@@ -972,9 +1003,18 @@ export default function App() {
         };
       }
 
-      // Rule 14: Confirm code only after successful database insert
+      // Rule 14: Confirm code and authoritative waitlist status returned by server
       newReg.codiSeguiment = dbResult.codiSeguiment;
       if (dbResult.id) newReg.id = dbResult.id;
+      if (dbResult.data) {
+        const serverWaitlist = Boolean(
+          dbResult.data.isWaitlist ||
+          dbResult.data.estat_inscripcio === 'espera' ||
+          dbResult.data.estat_inscripcio === 'llista_espera'
+        );
+        newReg.llistaEspera = serverWaitlist;
+        newReg.estatInscripcio = serverWaitlist ? 'llista_espera' : 'obertes';
+      }
 
       console.log(`[INSERT ok]: table public.inscripciones, id: ${newReg.id}, codi: ${newReg.codiSeguiment}, user: ${newReg.c1Nom} & ${newReg.c2Nom}`);
       addLog(`✓ Inscripció registrada persistentment a Supabase: ${newReg.codiSeguiment}`);
@@ -1004,9 +1044,10 @@ export default function App() {
   };
 
   const addRegistrationManual = async (newReg: Inscripcio) => {
-    // 1. Determine local registration status directly from global setting
-    const categoryStatus = await getEstatInscripcioGlobalFromDatabase();
+    // 1. Determine local registration status directly from category setting (bypassing 5-min cache)
+    const categoryStatus = await getEstatInscripcioGlobalFromDatabase(newReg.categoria);
     newReg.estatInscripcio = categoryStatus;
+    newReg.llistaEspera = categoryStatus === 'llista_espera';
 
     // Do NOT pre-calculate code or position; let database trigger assign them (Point 4)
     newReg.codiSeguiment = '';
@@ -1022,6 +1063,15 @@ export default function App() {
       if (res.ok) {
         newReg.codiSeguiment = res.codiSeguiment;
         if (res.id) newReg.id = res.id;
+        if (res.data) {
+          const serverWaitlist = Boolean(
+            res.data.isWaitlist ||
+            res.data.estat_inscripcio === 'espera' ||
+            res.data.estat_inscripcio === 'llista_espera'
+          );
+          newReg.llistaEspera = serverWaitlist;
+          newReg.estatInscripcio = serverWaitlist ? 'llista_espera' : 'obertes';
+        }
         const updated = [newReg, ...inscripcions];
         setInscripcions(updated);
         syncWithGoogle(updated);

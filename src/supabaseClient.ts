@@ -258,6 +258,11 @@ export async function preloadSupabaseSettings(keys: string[], bypassCache: boole
   if (!supabase || !Array.isArray(keys) || keys.length === 0) return;
 
   const uniqueKeys = Array.from(new Set(keys.filter(Boolean)));
+  if (bypassCache) {
+    for (const k of uniqueKeys) {
+      settingCache.delete(k);
+    }
+  }
   const missingKeys = bypassCache
     ? uniqueKeys
     : uniqueKeys.filter((k) => !getValidCachedSetting(k).hit);
@@ -446,7 +451,14 @@ export async function getEstatCategoriaFromDatabase(categoria?: string): Promise
 
   if (supabase) {
     try {
-      await preloadSupabaseSettings([specificKey, 'tast_config_2026', 'estat_inscripcio_global'], false);
+      // Bypass 5-min cache for tiny status & limit keys
+      await preloadSupabaseSettings([
+        'categoria_adulta_estat',
+        'categoria_juvenil_estat',
+        'categoria_adulta_limit',
+        'categoria_juvenil_limit',
+        'estat_inscripcio_global'
+      ], true);
       const val = await getSupabaseSetting<string | null>(specificKey, null, false);
       if (val && typeof val === 'string') {
         const clean = val.trim().toLowerCase();
@@ -454,15 +466,15 @@ export async function getEstatCategoriaFromDatabase(categoria?: string): Promise
         if (clean === 'llista_espera') return 'espera';
       }
 
-      // Fallback 1: check tast_config_2026
-      const sc = await getSupabaseSetting<any>('tast_config_2026', null, false);
+      // Fallback 1: check tast_config_2026 (bypass cache)
+      const sc = await getSupabaseSetting<any>('tast_config_2026', null, true);
       if (sc) {
         const catVal = isJuvenil ? sc.estatInscripcionsJuvenil : sc.estatInscripcionsAdult;
         if (catVal === 'obertes' || catVal === 'espera' || catVal === 'tancades') return catVal;
         if (catVal === 'llista_espera') return 'espera';
       }
 
-      // Fallback 2: check global estat_inscripcio_global
+      // Fallback 2: check global estat_inscripcio_global (already freshly preloaded)
       const globalVal = await getSupabaseSetting<string | null>('estat_inscripcio_global', null, false);
       if (globalVal && typeof globalVal === 'string') {
         const clean = globalVal.trim().toLowerCase();
