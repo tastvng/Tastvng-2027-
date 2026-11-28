@@ -438,7 +438,7 @@ export default async function emailHandler(req: any, res: any) {
               : `${prefixSubject}Confirmació de preinscripció - El Tast 2027`;
 
             const qrUrl = codiSeguiment
-              ? `https://api.qrserver.com/v1/create-qr-code/?size=250x250&color=e6007e&data=${encodeURIComponent(codiSeguiment)}`
+              ? `https://api.qrserver.com/v1/create-qr-code/?size=250x250&color=e6007e&qzone=2&margin=0&ecc=M&data=${encodeURIComponent(codiSeguiment)}`
               : '';
 
             const correctionBannerHtml = isCorrection ? `
@@ -500,7 +500,7 @@ export default async function emailHandler(req: any, res: any) {
                 ${qrUrl ? `
                 <div style="text-align: center; margin: 24px 0;">
                   <div style="display: inline-block; padding: 14px; background-color: #f8f9fa; border: 1px solid #e1e1e6; border-radius: 18px;">
-                    <img src="${qrUrl}" alt="QR Codi" width="180" height="180" style="display: block; border-radius: 10px;" />
+                    <img src="${qrUrl}" alt="QR Codi" width="180" height="180" style="display: block;" />
                   </div>
                 </div>
                 ` : ''}

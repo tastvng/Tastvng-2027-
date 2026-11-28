@@ -249,7 +249,7 @@ export async function sendConfirmationEmail(options: SendConfirmationOptions): P
   const prefixSubject = isCorrection ? (lang === 'ca' ? '[VERSIÓ CORREGIDA] ' : '[VERSIÓN CORREGIDA] ') : '';
   const subject = `${prefixSubject}Confirmació de preinscripció - El Tast 2027 [CODI DE SEGUIMENT: ${codiSeguiment}]`;
 
-  const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&color=e6007e&data=${encodeURIComponent(codiSeguiment)}`;
+  const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&color=e6007e&qzone=2&margin=0&ecc=M&data=${encodeURIComponent(codiSeguiment)}`;
 
   const correctionBannerHtml = isCorrection ? `
     <div style="background-color: #fef3c7; border: 1.5px solid #f59e0b; padding: 14px 18px; border-radius: 14px; text-align: center; margin-bottom: 22px; font-weight: bold; color: #92400e; font-size: 13px; line-height: 1.4;">
@@ -311,7 +311,7 @@ export async function sendConfirmationEmail(options: SendConfirmationOptions): P
 
       <div style="text-align: center; margin: 24px 0;">
         <div style="display: inline-block; padding: 14px; background-color: #f8f9fa; border: 1px solid #e1e1e6; border-radius: 18px;">
-          <img src="${qrUrl}" alt="QR Codi" width="180" height="180" style="display: block; border-radius: 10px;" />
+          <img src="${qrUrl}" alt="QR Codi" width="180" height="180" style="display: block;" />
         </div>
       </div>
 

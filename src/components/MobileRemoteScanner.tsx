@@ -22,7 +22,7 @@ import {
 import { useLanguage } from '../LanguageContext';
 import { supabase } from '../supabaseClient';
 import { safeFetchJson } from '../utils/scannerSync';
-import jsQR from 'jsqr';
+import QrScanner from 'qr-scanner';
 
 interface MobileRemoteScannerProps {
   syncKey: string;
@@ -62,6 +62,11 @@ export default function MobileRemoteScanner({
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [isPermissionDenied, setIsPermissionDenied] = useState(false);
   const [isScanning, setIsScanning] = useState(true);
+  const [hasFlash, setHasFlash] = useState(false);
+  const [flashOn, setFlashOn] = useState(false);
+  const [cameras, setCameras] = useState<QrScanner.Camera[]>([]);
+  const [activeCameraIndex, setActiveCameraIndex] = useState(0);
+  const [showScanTip, setShowScanTip] = useState(false);
 
   // Transmission states: 'ready' | 'transmitting' | 'success' | 'error'
   const [transmitStatus, setTransmitStatus] = useState<'ready' | 'transmitting' | 'success' | 'error'>('ready');
@@ -83,9 +88,7 @@ export default function MobileRemoteScanner({
   const [manualCode, setManualCode] = useState('');
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const animationFrameId = useRef<number | null>(null);
+  const scannerRef = useRef<QrScanner | null>(null);
   const isComponentMounted = useRef(true);
   const realtimeChannelRef = useRef<any>(null);
   const realtimeSubscribedRef = useRef<boolean>(false);
@@ -96,7 +99,7 @@ export default function MobileRemoteScanner({
   const ackReceivedScanIdsRef = useRef<Set<string>>(new Set());
   const ackTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const resumeTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const scanFrameRef = useRef<() => void>(() => {});
+  const onDecodedRef = useRef<(data: string) => void>(() => {});
 
   useEffect(() => {
     languageRef.current = language;
@@ -110,6 +113,20 @@ export default function MobileRemoteScanner({
     cameraActiveRef.current = cameraActive;
   }, [cameraActive]);
 
+  // Show positioning/lighting tip if camera stays active & analyzing for 10s with no QR detected
+  useEffect(() => {
+    setShowScanTip(false);
+    if (!cameraActive || !isScanning || transmitStatus !== 'ready') {
+      return;
+    }
+    const tipTimer = setTimeout(() => {
+      if (isComponentMounted.current && cameraActiveRef.current && isScanningRef.current) {
+        setShowScanTip(true);
+      }
+    }, 10000);
+    return () => clearTimeout(tipTimer);
+  }, [cameraActive, isScanning, transmitStatus, scannedCount]);
+
   const scheduleResumeScanning = (delayMs: number) => {
     if (resumeTimeoutRef.current) {
       clearTimeout(resumeTimeoutRef.current);
@@ -121,8 +138,8 @@ export default function MobileRemoteScanner({
       setTransmitStatus('ready');
       setIsScanning(true);
       isScanningRef.current = true;
-      if (cameraActiveRef.current && videoRef.current && streamRef.current) {
-        animationFrameId.current = requestAnimationFrame(() => scanFrameRef.current());
+      if (cameraActiveRef.current && scannerRef.current) {
+        scannerRef.current.start().catch(() => {});
       }
     }, delayMs);
   };
@@ -335,7 +352,7 @@ export default function MobileRemoteScanner({
     };
   }, [sessionId, syncKey, mobileId, mobileName]);
 
-  // 2. Camera Handling (Exclusively initiated via explicit user click/tap for iOS Safari & Android)
+  // 2. Camera Handling via Nimiq QrScanner (Exclusively initiated via explicit user click/tap)
   const startCamera = async () => {
     if (connectionStatus !== 'connected') {
       return;
@@ -343,9 +360,10 @@ export default function MobileRemoteScanner({
 
     setCameraError(null);
     setIsPermissionDenied(false);
+    setShowScanTip(false);
     setIsRequestingCamera(true);
 
-    // Stop any existing stream
+    // Stop & destroy any existing scanner instance
     stopCamera();
 
     try {
@@ -365,76 +383,129 @@ export default function MobileRemoteScanner({
         );
       }
 
-      // Constraints strictly matching camera specs: environment facing, 1280x720 ideal
-      let stream: MediaStream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: { 
-            facingMode: { ideal: "environment" }, 
-            width: { ideal: 1280 }, 
-            height: { ideal: 720 } 
-          },
-          audio: false
-        });
-      } catch (constraintErr: any) {
-        console.warn('Initial camera constraints failed, attempting fallback...', constraintErr);
-        if (constraintErr?.name !== 'NotAllowedError' && constraintErr?.name !== 'SecurityError') {
-          stream = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: { ideal: "environment" } },
-            audio: false
-          });
-        } else {
-          throw constraintErr;
-        }
+      if (!videoRef.current) {
+        throw new Error(
+          language === 'ca'
+            ? "No s'ha pogut inicialitzar el vídeo de la càmera."
+            : "No se ha podido inicializar el vídeo de la cámara."
+        );
       }
 
-      streamRef.current = stream;
+      const scanner = new QrScanner(
+        videoRef.current,
+        (result) => {
+          onDecodedRef.current(result.data);
+        },
+        {
+          preferredCamera: 'environment',
+          highlightScanRegion: true,
+          highlightCodeOutline: true,
+          maxScansPerSecond: 8,
+          returnDetailedScanResult: true,
+        }
+      );
+      scanner.setInversionMode('both');
+      scannerRef.current = scanner;
+
+      await scanner.start();
+
+      if (!isComponentMounted.current) {
+        scanner.stop();
+        scanner.destroy();
+        scannerRef.current = null;
+        return;
+      }
+
       cameraActiveRef.current = true;
       isScanningRef.current = true;
       setHasCameraPermission(true);
       setCameraActive(true);
       setIsScanning(true);
 
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        videoRef.current.setAttribute('playsinline', 'true');
-        await videoRef.current.play();
-        animationFrameId.current = requestAnimationFrame(() => scanFrameRef.current());
+      // Detect flash capability
+      try {
+        const flashSupported = await scanner.hasFlash();
+        if (isComponentMounted.current) {
+          setHasFlash(flashSupported);
+          setFlashOn(flashSupported ? scanner.isFlashOn() : false);
+        }
+      } catch {
+        if (isComponentMounted.current) {
+          setHasFlash(false);
+          setFlashOn(false);
+        }
+      }
+
+      // Detect multiple cameras for quick switching
+      try {
+        const availableCameras = await QrScanner.listCameras(true);
+        if (isComponentMounted.current) {
+          setCameras(availableCameras);
+          const videoTrack = (videoRef.current?.srcObject as MediaStream | null)?.getVideoTracks?.()[0];
+          const activeDeviceId = videoTrack?.getSettings?.()?.deviceId;
+          const foundIdx = activeDeviceId
+            ? availableCameras.findIndex((c) => c.id === activeDeviceId)
+            : availableCameras.findIndex((c) => /back|rear|environment|trasera/i.test(c.label));
+          setActiveCameraIndex(foundIdx >= 0 ? foundIdx : 0);
+        }
+      } catch {
+        if (isComponentMounted.current) {
+          setCameras([]);
+        }
       }
     } catch (err: any) {
       console.error('Camera activation error:', err);
+      if (scannerRef.current) {
+        try { scannerRef.current.stop(); } catch (e) {}
+        try { scannerRef.current.destroy(); } catch (e) {}
+        scannerRef.current = null;
+      }
+      cameraActiveRef.current = false;
       setCameraActive(false);
       setHasCameraPermission(false);
+      setHasFlash(false);
+      setFlashOn(false);
 
-      if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
+      const errName = typeof err === 'string' ? err : err?.name || '';
+      const errMsgStr = typeof err === 'string' ? err : err?.message || '';
+
+      if (
+        errName === 'NotAllowedError' ||
+        errName === 'PermissionDeniedError' ||
+        /permission|denied|not allowed/i.test(errMsgStr)
+      ) {
         setIsPermissionDenied(true);
         setCameraError(
           language === 'ca'
             ? "Permís de càmera denegat. Activa'l a la configuració del navegador."
             : "Permiso de cámara denegado. Actívalo en los ajustes del navegador."
         );
-      } else if (err?.name === 'NotFoundError' || err?.name === 'DevicesNotFoundError') {
+      } else if (
+        errName === 'NotFoundError' ||
+        errName === 'DevicesNotFoundError' ||
+        /camera not found|no camera/i.test(errMsgStr)
+      ) {
         setIsPermissionDenied(false);
         setCameraError(
           language === 'ca'
             ? "No s'ha trobat cap càmera."
             : "No se ha encontrado ninguna cámara."
         );
-      } else if (err?.name === 'NotReadableError' || err?.name === 'TrackStartError') {
+      } else if (errName === 'NotReadableError' || errName === 'TrackStartError') {
         setIsPermissionDenied(false);
         setCameraError(
           language === 'ca'
             ? "La càmera està ocupada per una altra aplicació o bloquejada pel sistema."
             : "La cámara está ocupada por otra aplicación o bloqueada por el sistema."
         );
-      } else if (err?.name === 'SecurityError') {
+      } else if (errName === 'SecurityError' || /https|secure/i.test(errMsgStr)) {
         setIsPermissionDenied(false);
         setCameraError(
           language === 'ca'
             ? "La càmera requereix una connexió HTTPS segura."
             : "La cámara requiere una conexión HTTPS segura."
         );
-      } else if (err?.name === 'AbortError') {
+      } else if (errName === 'AbortError') {
         setIsPermissionDenied(false);
         setCameraError(
           language === 'ca'
@@ -444,7 +515,7 @@ export default function MobileRemoteScanner({
       } else {
         setIsPermissionDenied(false);
         setCameraError(
-          err?.message || (language === 'ca' 
+          errMsgStr || (language === 'ca' 
             ? "No s'ha pogut iniciar la càmera." 
             : "No se ha podido iniciar la cámara.")
         );
@@ -455,94 +526,85 @@ export default function MobileRemoteScanner({
   };
 
   const stopCamera = () => {
-    if (animationFrameId.current !== null) {
-      cancelAnimationFrame(animationFrameId.current);
-      animationFrameId.current = null;
-    }
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach(track => {
-        try { track.stop(); } catch (e) {}
-      });
-      streamRef.current = null;
-    }
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
+    if (scannerRef.current) {
+      try { scannerRef.current.stop(); } catch (e) {}
+      try { scannerRef.current.destroy(); } catch (e) {}
+      scannerRef.current = null;
     }
     cameraActiveRef.current = false;
     setCameraActive(false);
+    setHasFlash(false);
+    setFlashOn(false);
+    setShowScanTip(false);
   };
 
-  // 3. QR Decoding Loop
-  const scanFrame = () => {
-    if (!videoRef.current || !streamRef.current || !isScanningRef.current) {
-      if (isScanningRef.current) {
-        animationFrameId.current = requestAnimationFrame(() => scanFrameRef.current());
-      }
-      return;
+  const handleToggleFlash = async () => {
+    const scanner = scannerRef.current;
+    if (!scanner || !hasFlash) return;
+    try {
+      await scanner.toggleFlash();
+      setFlashOn(scanner.isFlashOn());
+    } catch (e) {
+      console.warn('Flash toggle error:', e);
     }
+  };
 
-    const video = videoRef.current;
-    if (video.readyState === video.HAVE_ENOUGH_DATA && video.videoWidth > 0 && video.videoHeight > 0) {
-      if (!canvasRef.current) {
-        canvasRef.current = document.createElement('canvas');
+  const handleSwitchCamera = async () => {
+    const scanner = scannerRef.current;
+    if (!scanner || cameras.length < 2) return;
+    const nextIdx = (activeCameraIndex + 1) % cameras.length;
+    const nextCam = cameras[nextIdx];
+    if (!nextCam) return;
+    try {
+      await scanner.setCamera(nextCam.id);
+      setActiveCameraIndex(nextIdx);
+      const flashSupported = await scanner.hasFlash().catch(() => false);
+      if (isComponentMounted.current) {
+        setHasFlash(flashSupported);
+        setFlashOn(flashSupported ? scanner.isFlashOn() : false);
       }
-      const canvas = canvasRef.current;
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      if (ctx) {
-        const maxDim = 1024;
-        const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
-        canvas.width = Math.round(video.videoWidth * scale);
-        canvas.height = Math.round(video.videoHeight * scale);
-        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    } catch (e) {
+      console.warn('Switch camera error:', e);
+    }
+  };
 
-        try {
-          const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-          const code = jsQR(imageData.data, imageData.width, imageData.height, {
-            inversionAttempts: 'attemptBoth'
-          });
+  // 3. Clean decoded QR payload (URL or plain tracking code)
+  const onDecoded = (data: string) => {
+    if (!data || !data.trim() || !isScanningRef.current) return;
+    let cleanCode = data.trim();
 
-          if (code && code.data && code.data.trim()) {
-            let cleanCode = code.data.trim();
-
-            // Extract tracking code or ID if formatted as URL query string
-            if (cleanCode.includes('://') || cleanCode.includes('?')) {
-              try {
-                const urlObj = new URL(cleanCode);
-                const extracted = urlObj.searchParams.get('codi') || 
-                  urlObj.searchParams.get('code') || 
-                  urlObj.searchParams.get('id');
-                if (extracted) {
-                  cleanCode = extracted;
-                } else {
-                  const parts = urlObj.pathname.split('/').filter(Boolean);
-                  if (parts.length > 0) cleanCode = parts[parts.length - 1];
-                }
-              } catch (e) {}
-            }
-
-            if (cleanCode) {
-              handleCodeScanned(cleanCode);
-              return; // Stop scan loop while transmitting
-            }
-          }
-        } catch (e) {
-          // ignore scan frame error
+    // Extract tracking code or ID if formatted as URL query string
+    if (cleanCode.includes('://') || cleanCode.includes('?')) {
+      try {
+        const urlObj = new URL(cleanCode);
+        const extracted = urlObj.searchParams.get('codi') || 
+          urlObj.searchParams.get('code') || 
+          urlObj.searchParams.get('id');
+        if (extracted) {
+          cleanCode = extracted;
+        } else {
+          const parts = urlObj.pathname.split('/').filter(Boolean);
+          if (parts.length > 0) cleanCode = parts[parts.length - 1];
         }
-      }
+      } catch (e) {}
     }
 
-    animationFrameId.current = requestAnimationFrame(() => scanFrameRef.current());
+    if (cleanCode) {
+      setShowScanTip(false);
+      handleCodeScanned(cleanCode, false);
+    }
   };
 
-  scanFrameRef.current = scanFrame;
+  onDecodedRef.current = onDecoded;
 
   // 4. Send scanned code to Desktop PC
-  const handleCodeScanned = async (codeToTransmit: string) => {
-    if (!codeToTransmit || !isScanningRef.current) return;
+  const handleCodeScanned = async (codeToTransmit: string, isManual: boolean = false) => {
+    if (!codeToTransmit) return;
+    if (!isManual && !isScanningRef.current) return;
 
     // Fast anti-double-scan debounce for identical QR within 1.5s
     const now = Date.now();
-    if (lastScannedCodeRef.current === codeToTransmit && (now - lastScannedTimeRef.current < 1500)) {
+    if (!isManual && lastScannedCodeRef.current === codeToTransmit && (now - lastScannedTimeRef.current < 1500)) {
       return;
     }
     lastScannedCodeRef.current = codeToTransmit;
@@ -560,6 +622,14 @@ export default function MobileRemoteScanner({
       resumeTimeoutRef.current = null;
     }
 
+    // Pause scanner without stopping the camera stream while transmitting
+    if (scannerRef.current && cameraActiveRef.current) {
+      try {
+        scannerRef.current.pause().catch(() => {});
+      } catch (e) {}
+    }
+
+    setShowScanTip(false);
     setScanResultBanner(null);
     setScanErrorMessage(null);
     setIsScanning(false);
@@ -679,11 +749,11 @@ export default function MobileRemoteScanner({
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!manualCode.trim()) return;
-    const code = manualCode.trim();
+    const cleaned = manualCode.replace(/\s+/g, '').toUpperCase();
+    if (!cleaned) return;
     setManualCode('');
     setShowManualInput(false);
-    handleCodeScanned(code);
+    handleCodeScanned(cleaned, true);
   };
 
   return (
@@ -871,14 +941,35 @@ export default function MobileRemoteScanner({
                 id="mobile-video-stream"
               />
 
-              {/* Active Reticle & Laser Scanning Line */}
-              {cameraActive && (
-                <div className="absolute inset-0 border-[36px] border-zinc-950/70 pointer-events-none">
-                  <div className="w-full h-full border-2 border-dashed border-[#ff0090] rounded-2xl relative shadow-inner">
-                    {isScanning && (
-                      <div className="absolute left-1 right-1 h-0.5 bg-[#ff0090] shadow-[0_0_12px_#ff0090] animate-bounce top-1/2" />
-                    )}
-                  </div>
+              {/* Flash & Camera Switcher overlay buttons when camera is active */}
+              {cameraActive && (hasFlash || cameras.length > 1) && (
+                <div className="absolute top-3 right-3 z-20 flex items-center gap-2">
+                  {hasFlash && (
+                    <button
+                      type="button"
+                      onClick={handleToggleFlash}
+                      className={`w-10 h-10 rounded-full flex items-center justify-center text-base border shadow-lg transition cursor-pointer ${
+                        flashOn
+                          ? 'bg-amber-400 text-zinc-950 border-amber-300'
+                          : 'bg-zinc-950/75 text-white border-zinc-700 hover:bg-zinc-900'
+                      }`}
+                      id="btn-toggle-flash"
+                      title={language === 'ca' ? "Llanterna" : "Flash"}
+                    >
+                      🔦
+                    </button>
+                  )}
+                  {cameras.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={handleSwitchCamera}
+                      className="w-10 h-10 rounded-full bg-zinc-950/75 hover:bg-zinc-900 text-white border border-zinc-700 shadow-lg flex items-center justify-center transition cursor-pointer"
+                      id="btn-switch-camera"
+                      title={language === 'ca' ? "Canviar de càmera" : "Cambiar de cámara"}
+                    >
+                      <RotateCw size={16} />
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -1023,6 +1114,26 @@ export default function MobileRemoteScanner({
               ) : null}
             </div>
 
+            {/* Live diagnostic line underneath the video */}
+            {cameraActive && (
+              <p className="mt-2 text-xs text-zinc-400 font-sans text-center" id="mobile-scanner-diagnostic">
+                {isScanning && transmitStatus === 'ready'
+                  ? (language === 'ca' ? 'Càmera activa · analitzant…' : 'Cámara activa · analizando…')
+                  : 'En pausa'}
+              </p>
+            )}
+
+            {/* 10-second scanning tip */}
+            {cameraActive && showScanTip && (
+              <div className="mt-2 w-full max-w-[340px] px-3 py-2 bg-amber-950/50 border border-amber-500/30 rounded-xl text-center">
+                <p className="text-[11px] text-amber-200 leading-snug font-sans">
+                  {language === 'ca'
+                    ? "Consell: allunya una mica el mòbil, evita reflexos i puja la brillantor de la pantalla on hi ha el QR."
+                    : "Consejo: aleja un poco el móvil, evita reflejos y sube el brillo de la pantalla donde está el QR."}
+                </p>
+              </div>
+            )}
+
             {/* Always show last scanned QR text underneath in small monospace */}
             {lastScannedCode && (
               <div className="mt-2.5 w-full max-w-[340px] px-3 py-1.5 bg-zinc-900/90 border border-zinc-800 rounded-xl text-center">
@@ -1129,17 +1240,16 @@ export default function MobileRemoteScanner({
             <button
               type="button"
               onClick={() => setShowManualInput(true)}
-              className="w-full py-2.5 px-4 bg-zinc-900 hover:bg-zinc-850 text-zinc-400 hover:text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-2 border border-zinc-800 cursor-pointer"
+              className="w-full py-2.5 px-4 bg-zinc-900 hover:bg-zinc-850 text-zinc-300 hover:text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-2 border border-zinc-800 cursor-pointer"
               id="btn-toggle-manual-input"
             >
-              <Keyboard size={14} />
-              {language === 'ca' ? "Introduir codi manualment" : "Introducir código manualmente"}
+              <span>{language === 'ca' ? "⌨️ Introduir codi a mà" : "⌨️ Introducir código a mano"}</span>
             </button>
           ) : (
             <form onSubmit={handleManualSubmit} className="space-y-2 bg-zinc-900/80 p-3 rounded-2xl border border-zinc-800">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-bold text-zinc-300 uppercase tracking-wide">
-                  {language === 'ca' ? "Codi d'inscripció (ex: A0001, J0001, LE00001)" : "Código de inscripción (ej: A0001, J0001, LE00001)"}
+                  {language === 'ca' ? "Codi d'inscripció" : "Código de inscripción"}
                 </span>
                 <button
                   type="button"
@@ -1154,8 +1264,11 @@ export default function MobileRemoteScanner({
                   type="text"
                   value={manualCode}
                   onChange={(e) => setManualCode(e.target.value)}
-                  placeholder="A0001 / J0001 / LE00001"
-                  className="flex-1 bg-zinc-950 border border-zinc-750 rounded-xl px-3 py-2 text-xs font-mono font-bold text-white focus:outline-none focus:border-[#ff0090]"
+                  placeholder="A0045"
+                  autoCapitalize="characters"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  className="flex-1 bg-zinc-950 border border-zinc-750 rounded-xl px-3 py-2 text-xs font-mono font-bold uppercase text-white focus:outline-none focus:border-[#ff0090]"
                   id="mobile-manual-code-input"
                   autoFocus
                 />
@@ -1166,7 +1279,7 @@ export default function MobileRemoteScanner({
                   id="btn-submit-manual-code"
                 >
                   <Send size={13} />
-                  {language === 'ca' ? "Enviar" : "Enviar"}
+                  Enviar
                 </button>
               </div>
             </form>
