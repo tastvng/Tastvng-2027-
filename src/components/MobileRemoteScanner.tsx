@@ -67,6 +67,12 @@ export default function MobileRemoteScanner({
   const [transmitStatus, setTransmitStatus] = useState<'ready' | 'transmitting' | 'success' | 'error'>('ready');
   const [lastScannedCode, setLastScannedCode] = useState<string | null>(null);
   const [scannedCount, setScannedCount] = useState(0);
+  const [scanErrorMessage, setScanErrorMessage] = useState<string | null>(null);
+  const [scanResultBanner, setScanResultBanner] = useState<{
+    found: boolean;
+    nombre: string | null;
+    code: string;
+  } | null>(null);
 
   // Cooldown tracker to avoid re-scanning the exact same code repeatedly
   const lastScannedCodeRef = useRef<string | null>(null);
@@ -82,6 +88,44 @@ export default function MobileRemoteScanner({
   const animationFrameId = useRef<number | null>(null);
   const isComponentMounted = useRef(true);
   const realtimeChannelRef = useRef<any>(null);
+  const realtimeSubscribedRef = useRef<boolean>(false);
+  const isScanningRef = useRef<boolean>(true);
+  const cameraActiveRef = useRef<boolean>(false);
+  const languageRef = useRef(language);
+  const pendingAckScanIdRef = useRef<string | null>(null);
+  const ackReceivedScanIdsRef = useRef<Set<string>>(new Set());
+  const ackTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const resumeTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scanFrameRef = useRef<() => void>(() => {});
+
+  useEffect(() => {
+    languageRef.current = language;
+  }, [language]);
+
+  useEffect(() => {
+    isScanningRef.current = isScanning;
+  }, [isScanning]);
+
+  useEffect(() => {
+    cameraActiveRef.current = cameraActive;
+  }, [cameraActive]);
+
+  const scheduleResumeScanning = (delayMs: number) => {
+    if (resumeTimeoutRef.current) {
+      clearTimeout(resumeTimeoutRef.current);
+    }
+    resumeTimeoutRef.current = setTimeout(() => {
+      if (!isComponentMounted.current) return;
+      setScanResultBanner(null);
+      setScanErrorMessage(null);
+      setTransmitStatus('ready');
+      setIsScanning(true);
+      isScanningRef.current = true;
+      if (cameraActiveRef.current && videoRef.current && streamRef.current) {
+        animationFrameId.current = requestAnimationFrame(() => scanFrameRef.current());
+      }
+    }, delayMs);
+  };
 
   // Save mobile session metadata in independent localStorage key
   useEffect(() => {
@@ -96,20 +140,18 @@ export default function MobileRemoteScanner({
     } catch (e) {}
   }, [STORAGE_KEY, sessionId, syncKey, mobileId, mobileName]);
 
-  // 1. Establish session connection with server and Supabase Realtime
+  // 1. Establish session connection with Supabase Realtime (primary) and /api/scanner (fallback)
   useEffect(() => {
     isComponentMounted.current = true;
-    let pingInterval: any = null;
+    realtimeSubscribedRef.current = false;
+    let heartbeatInterval: ReturnType<typeof setInterval> | null = null;
 
     console.log('[MOBILE SCANNER] session received', { sessionId, syncKey, mobileId, mobileName });
 
-    async function initSession() {
+    // Best-effort serverless registration fallback (never overrides an active Realtime connection)
+    async function initSessionFallback() {
       try {
-        setConnectionStatus('connecting');
-        console.log('[MOBILE SCANNER] registering mobile', { sessionId, syncKey, mobileId });
-
-        const endpointUrl = '/api/scanner';
-        const res = await fetch(endpointUrl, {
+        await safeFetchJson<any>('/api/scanner', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -120,40 +162,15 @@ export default function MobileRemoteScanner({
             mobileName
           })
         });
-
-        const contentType = (res.headers.get('content-type') || '').toLowerCase();
-        if (!contentType.includes('application/json')) {
-          const rawText = await res.text();
-          const preview = rawText.length > 200 ? rawText.slice(0, 200) + '...' : rawText;
-          console.error(`[MOBILE SCANNER] Endpoint ${endpointUrl} returned non-JSON (${res.status}):`, preview);
-          if (!isComponentMounted.current) return;
-          setConnectionStatus('error');
-          setConnectionError(`Error tècnic (${res.status}) a ${endpointUrl}: ${preview}`);
-          return;
-        }
-
-        const data = await res.json();
-        if (!isComponentMounted.current) return;
-
-        if (res.ok && data.ok) {
-          console.log('[MOBILE SCANNER] mobile connected', { sessionId, syncKey, mobileId });
-          setConnectionStatus('connected');
-          setConnectionError(null);
-        } else {
-          setConnectionStatus(data.status === 'sesion_caducada' || data.code === 'SESSION_EXPIRED' ? 'expired' : 'error');
-          setConnectionError(data.error || (language === 'ca' ? 'Error en connectar a la sessió' : 'Error al conectar a la sesión'));
-        }
-      } catch (err: any) {
-        if (!isComponentMounted.current) return;
-        console.error('[MOBILE SCANNER] registration network error:', err);
-        setConnectionStatus('reconnecting');
-        setConnectionError(err?.message || (language === 'ca' ? 'Error de xarxa en connectar' : 'Error de red al conectar'));
+      } catch {
+        // silent fallback
       }
     }
 
-    initSession();
+    setConnectionStatus('connecting');
+    initSessionFallback();
 
-    // Setup Supabase Realtime Channel if available
+    // Setup Supabase Realtime Channel (source of truth for connection, heartbeat, ack & result)
     if (supabase) {
       try {
         const channel = supabase.channel(`remote-scanner:${sessionId}`, {
@@ -168,12 +185,70 @@ export default function MobileRemoteScanner({
             const targetMobile = msg?.payload?.mobileId;
             if (!targetSession || targetSession === sessionId || targetMobile === mobileId) {
               console.log('[MOBILE SCANNER] Received disconnect from PC');
+              if (heartbeatInterval) {
+                clearInterval(heartbeatInterval);
+                heartbeatInterval = null;
+              }
+              realtimeSubscribedRef.current = false;
               setConnectionStatus('disconnected');
               stopCamera();
             }
           })
+          .on('broadcast', { event: 'scan_ack' }, (msg: any) => {
+            if (!isComponentMounted.current) return;
+            const payload = msg?.payload;
+            const ackScanId = payload?.scanId;
+            if (!ackScanId || !payload?.received) return;
+
+            ackReceivedScanIdsRef.current.add(ackScanId);
+            if (ackReceivedScanIdsRef.current.size > 200) {
+              const first = Array.from(ackReceivedScanIdsRef.current).slice(0, 50);
+              first.forEach(id => ackReceivedScanIdsRef.current.delete(id));
+            }
+
+            if (pendingAckScanIdRef.current === ackScanId) {
+              if (ackTimeoutRef.current) {
+                clearTimeout(ackTimeoutRef.current);
+                ackTimeoutRef.current = null;
+              }
+              pendingAckScanIdRef.current = null;
+              setScanErrorMessage(null);
+              setTransmitStatus('success');
+              setScannedCount(prev => prev + 1);
+              // Safety resume in case scan_result is delayed; scan_result resets this to 2s
+              scheduleResumeScanning(2500);
+            }
+          })
+          .on('broadcast', { event: 'scan_result' }, (msg: any) => {
+            if (!isComponentMounted.current) return;
+            const payload = msg?.payload;
+            if (!payload) return;
+            const resScanId = payload.scanId;
+
+            if (resScanId && pendingAckScanIdRef.current === resScanId) {
+              if (ackTimeoutRef.current) {
+                clearTimeout(ackTimeoutRef.current);
+                ackTimeoutRef.current = null;
+              }
+              pendingAckScanIdRef.current = null;
+              if (!ackReceivedScanIdsRef.current.has(resScanId)) {
+                ackReceivedScanIdsRef.current.add(resScanId);
+                setScannedCount(prev => prev + 1);
+              }
+            }
+
+            setScanErrorMessage(null);
+            setScanResultBanner({
+              found: Boolean(payload.found),
+              nombre: payload.nombre || null,
+              code: String(payload.code || '')
+            });
+            setTransmitStatus(payload.found ? 'success' : 'error');
+            scheduleResumeScanning(2000);
+          })
           .subscribe((status) => {
             if (status === 'SUBSCRIBED') {
+              realtimeSubscribedRef.current = true;
               channel.send({
                 type: 'broadcast',
                 event: 'mobile_status',
@@ -186,14 +261,39 @@ export default function MobileRemoteScanner({
                   timestamp: Date.now() 
                 }
               }).catch(() => {});
+
+              // Send Realtime heartbeat every 15 seconds while subscribed
+              if (heartbeatInterval) {
+                clearInterval(heartbeatInterval);
+              }
+              heartbeatInterval = setInterval(() => {
+                if (!isComponentMounted.current || !realtimeSubscribedRef.current) return;
+                channel.send({
+                  type: 'broadcast',
+                  event: 'heartbeat',
+                  payload: {
+                    sessionId,
+                    syncKey,
+                    mobileId,
+                    mobileName,
+                    timestamp: Date.now()
+                  }
+                }).catch(() => {});
+              }, 15000);
+
               console.log('[MOBILE SCANNER] mobile connected (Realtime)', { sessionId, syncKey, mobileId });
               if (isComponentMounted.current) {
                 setConnectionStatus('connected');
                 setConnectionError(null);
               }
-            } else if (status === 'TIMED_OUT' || status === 'CHANNEL_ERROR') {
+            } else if (status === 'TIMED_OUT' || status === 'CHANNEL_ERROR' || status === 'CLOSED') {
+              realtimeSubscribedRef.current = false;
+              if (heartbeatInterval) {
+                clearInterval(heartbeatInterval);
+                heartbeatInterval = null;
+              }
               if (isComponentMounted.current) {
-                setConnectionStatus('reconnecting');
+                setConnectionStatus(prev => (prev === 'disconnected' ? 'disconnected' : 'reconnecting'));
               }
             }
           });
@@ -202,40 +302,12 @@ export default function MobileRemoteScanner({
       }
     }
 
-    // Heartbeat ping every 12 seconds to keep connection alive
-    pingInterval = setInterval(async () => {
-      if (!isComponentMounted.current) return;
-      try {
-        const res = await safeFetchJson<any>('/api/scanner', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'ping',
-            from: 'mobile',
-            sessionId,
-            syncKey,
-            mobileId
-          })
-        });
-        if (res.data?.status === 'sesion_caducada' || res.data?.code === 'SESSION_EXPIRED') {
-          setConnectionStatus('expired');
-          stopCamera();
-        } else if (res.data?.status === 'movil_desconectado') {
-          setConnectionStatus('disconnected');
-          stopCamera();
-        } else if (res.ok && connectionStatus === 'reconnecting') {
-          setConnectionStatus('connected');
-        }
-      } catch (e) {
-        if (isComponentMounted.current && connectionStatus === 'connected') {
-          setConnectionStatus('reconnecting');
-        }
-      }
-    }, 12000);
-
     return () => {
       isComponentMounted.current = false;
-      if (pingInterval) clearInterval(pingInterval);
+      realtimeSubscribedRef.current = false;
+      if (heartbeatInterval) clearInterval(heartbeatInterval);
+      if (ackTimeoutRef.current) clearTimeout(ackTimeoutRef.current);
+      if (resumeTimeoutRef.current) clearTimeout(resumeTimeoutRef.current);
       stopCamera();
       const channel = realtimeChannelRef.current;
       if (channel && supabase) {
@@ -261,7 +333,7 @@ export default function MobileRemoteScanner({
         }
       }
     };
-  }, [sessionId, syncKey, mobileId, mobileName, language]);
+  }, [sessionId, syncKey, mobileId, mobileName]);
 
   // 2. Camera Handling (Exclusively initiated via explicit user click/tap for iOS Safari & Android)
   const startCamera = async () => {
@@ -317,6 +389,8 @@ export default function MobileRemoteScanner({
       }
 
       streamRef.current = stream;
+      cameraActiveRef.current = true;
+      isScanningRef.current = true;
       setHasCameraPermission(true);
       setCameraActive(true);
       setIsScanning(true);
@@ -325,7 +399,7 @@ export default function MobileRemoteScanner({
         videoRef.current.srcObject = stream;
         videoRef.current.setAttribute('playsinline', 'true');
         await videoRef.current.play();
-        animationFrameId.current = requestAnimationFrame(scanFrame);
+        animationFrameId.current = requestAnimationFrame(() => scanFrameRef.current());
       }
     } catch (err: any) {
       console.error('Camera activation error:', err);
@@ -394,34 +468,37 @@ export default function MobileRemoteScanner({
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+    cameraActiveRef.current = false;
     setCameraActive(false);
   };
 
   // 3. QR Decoding Loop
   const scanFrame = () => {
-    if (!videoRef.current || !streamRef.current || !isScanning) {
-      if (isScanning) {
-        animationFrameId.current = requestAnimationFrame(scanFrame);
+    if (!videoRef.current || !streamRef.current || !isScanningRef.current) {
+      if (isScanningRef.current) {
+        animationFrameId.current = requestAnimationFrame(() => scanFrameRef.current());
       }
       return;
     }
 
     const video = videoRef.current;
-    if (video.readyState === video.HAVE_ENOUGH_DATA) {
+    if (video.readyState === video.HAVE_ENOUGH_DATA && video.videoWidth > 0 && video.videoHeight > 0) {
       if (!canvasRef.current) {
         canvasRef.current = document.createElement('canvas');
       }
       const canvas = canvasRef.current;
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (ctx) {
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
+        const maxDim = 1024;
+        const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
+        canvas.width = Math.round(video.videoWidth * scale);
+        canvas.height = Math.round(video.videoHeight * scale);
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
         try {
           const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
           const code = jsQR(imageData.data, imageData.width, imageData.height, {
-            inversionAttempts: 'dontInvert'
+            inversionAttempts: 'attemptBoth'
           });
 
           if (code && code.data && code.data.trim()) {
@@ -454,12 +531,14 @@ export default function MobileRemoteScanner({
       }
     }
 
-    animationFrameId.current = requestAnimationFrame(scanFrame);
+    animationFrameId.current = requestAnimationFrame(() => scanFrameRef.current());
   };
+
+  scanFrameRef.current = scanFrame;
 
   // 4. Send scanned code to Desktop PC
   const handleCodeScanned = async (codeToTransmit: string) => {
-    if (!codeToTransmit || !isScanning) return;
+    if (!codeToTransmit || !isScanningRef.current) return;
 
     // Fast anti-double-scan debounce for identical QR within 1.5s
     const now = Date.now();
@@ -469,12 +548,25 @@ export default function MobileRemoteScanner({
     lastScannedCodeRef.current = codeToTransmit;
     lastScannedTimeRef.current = now;
 
-    // Generate unique scanId for reliable deduplication on PC
+    // Generate unique scanId for reliable deduplication & ack on PC
     const scanId = `scan_${now}_${Math.random().toString(36).substring(2, 7)}`;
 
+    if (ackTimeoutRef.current) {
+      clearTimeout(ackTimeoutRef.current);
+      ackTimeoutRef.current = null;
+    }
+    if (resumeTimeoutRef.current) {
+      clearTimeout(resumeTimeoutRef.current);
+      resumeTimeoutRef.current = null;
+    }
+
+    setScanResultBanner(null);
+    setScanErrorMessage(null);
     setIsScanning(false);
+    isScanningRef.current = false;
     setTransmitStatus('transmitting');
     setLastScannedCode(codeToTransmit);
+    pendingAckScanIdRef.current = scanId;
 
     // Haptic feedback if available on smartphone
     if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
@@ -486,81 +578,55 @@ export default function MobileRemoteScanner({
     // Audio beep
     playBeepSound();
 
-    try {
-      console.log('[MOBILE SCANNER] QR code sent', { codeToTransmit, mobileId, scanId });
-
-      // a) Broadcast via Supabase Realtime for instant zero-latency delivery
-      if (realtimeChannelRef.current) {
-        realtimeChannelRef.current.send({
-          type: 'broadcast',
-          event: 'scanned_code',
-          payload: {
-            code: codeToTransmit,
-            syncKey,
-            sessionId,
-            mobileId,
-            mobileName,
-            scanId,
-            timestamp: now
-          }
-        }).catch(() => {});
+    // 4-second timeout waiting for Realtime scan_ack from PC
+    ackTimeoutRef.current = setTimeout(() => {
+      if (!isComponentMounted.current) return;
+      if (pendingAckScanIdRef.current === scanId && !ackReceivedScanIdsRef.current.has(scanId)) {
+        pendingAckScanIdRef.current = null;
+        setScanResultBanner(null);
+        setScanErrorMessage(
+          languageRef.current === 'ca'
+            ? "L'ordinador no ha rebut el codi. Torna a escanejar."
+            : "El ordenador no ha recibido el código. Vuelve a escanear."
+        );
+        setTransmitStatus('error');
+        scheduleResumeScanning(2500);
       }
+    }, 4000);
 
-      // b) Send via Serverless Session API (resilient fallback)
-      const res = await safeFetchJson<any>('/api/scanner', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'mobile_scan',
-          sessionId,
+    console.log('[MOBILE SCANNER] QR code sent', { codeToTransmit, mobileId, scanId });
+
+    // a) Broadcast via Supabase Realtime for instant zero-latency delivery
+    if (realtimeChannelRef.current) {
+      realtimeChannelRef.current.send({
+        type: 'broadcast',
+        event: 'scanned_code',
+        payload: {
+          code: codeToTransmit,
           syncKey,
+          sessionId,
           mobileId,
           mobileName,
           scanId,
-          code: codeToTransmit
-        })
-      });
-
-      if (res.ok && res.data?.ok) {
-        setTransmitStatus('success');
-        setScannedCount(prev => prev + 1);
-
-        // Resume scanning automatically after 1.2s WITHOUT stopping camera stream or resetting connection
-        setTimeout(() => {
-          if (!isComponentMounted.current) return;
-          setTransmitStatus('ready');
-          setLastScannedCode(null);
-          setIsScanning(true);
-          if (cameraActive && videoRef.current) {
-            animationFrameId.current = requestAnimationFrame(scanFrame);
-          }
-        }, 1200);
-      } else {
-        setTransmitStatus('error');
-        if (res.data?.status === 'sesion_caducada' || res.status === 410) {
-          setConnectionStatus('expired');
+          timestamp: now
         }
-        setTimeout(() => {
-          if (!isComponentMounted.current) return;
-          setTransmitStatus('ready');
-          setIsScanning(true);
-          if (cameraActive && videoRef.current) {
-            animationFrameId.current = requestAnimationFrame(scanFrame);
-          }
-        }, 1800);
-      }
-    } catch (err) {
-      console.error('[MOBILE SCANNER] Error transmitting code to PC:', err);
-      setTransmitStatus('error');
-      setTimeout(() => {
-        if (!isComponentMounted.current) return;
-        setTransmitStatus('ready');
-        setIsScanning(true);
-        if (cameraActive && videoRef.current) {
-          animationFrameId.current = requestAnimationFrame(scanFrame);
-        }
-      }, 1800);
+      }).catch(() => {});
     }
+
+    // b) Send via Serverless Session API strictly as silent fallback (its error never overrides scan_ack)
+    safeFetchJson<any>('/api/scanner', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'mobile_scan',
+        sessionId,
+        syncKey,
+        mobileId,
+        mobileName,
+        scanId,
+        code: codeToTransmit
+      })
+    }).catch(() => {});
   };
 
   const handleDisconnectMobile = async () => {
@@ -886,8 +952,39 @@ export default function MobileRemoteScanner({
                 </div>
               )}
 
-              {/* Instant HUD Status Banner when Code is Transmitted */}
-              {transmitStatus === 'transmitting' && (
+              {/* Instant HUD Status Banner when Code is Transmitted / Result Received */}
+              {scanResultBanner ? (
+                <div className={`absolute inset-0 backdrop-blur-xs flex flex-col items-center justify-center text-center p-6 space-y-3 z-20 animate-in zoom-in-95 duration-150 ${
+                  scanResultBanner.found ? 'bg-emerald-950/92' : 'bg-rose-950/92'
+                }`}>
+                  {scanResultBanner.found ? (
+                    <>
+                      <div className="w-16 h-16 rounded-full bg-emerald-500/25 text-emerald-300 flex items-center justify-center shadow-lg border border-emerald-400/50">
+                        <CheckCircle size={38} />
+                      </div>
+                      <h4 className="font-black text-xl text-emerald-300 leading-tight px-2">
+                        ✓ {scanResultBanner.nombre}
+                      </h4>
+                      {scanResultBanner.code && (
+                        <p className="text-xs font-mono text-emerald-200/90 font-bold bg-emerald-900/60 px-3 py-1 rounded-lg border border-emerald-500/30">
+                          {scanResultBanner.code}
+                        </p>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <div className="w-16 h-16 rounded-full bg-rose-500/25 text-rose-300 flex items-center justify-center shadow-lg border border-rose-400/50">
+                        <AlertTriangle size={38} />
+                      </div>
+                      <h4 className="font-black text-lg text-rose-200 leading-tight px-2">
+                        {language === 'ca'
+                          ? `Codi no trobat: ${scanResultBanner.code}`
+                          : `Código no encontrado: ${scanResultBanner.code}`}
+                      </h4>
+                    </>
+                  )}
+                </div>
+              ) : transmitStatus === 'transmitting' ? (
                 <div className="absolute inset-0 bg-black/85 backdrop-blur-xs flex flex-col items-center justify-center text-center p-6 space-y-2 z-20 animate-in fade-in duration-100">
                   <RotateCw size={40} className="animate-spin text-[#ff0090]" />
                   <h4 className="font-bold text-sm text-white">
@@ -897,41 +994,44 @@ export default function MobileRemoteScanner({
                     {lastScannedCode}
                   </p>
                 </div>
-              )}
-
-              {transmitStatus === 'success' && (
+              ) : transmitStatus === 'success' ? (
                 <div className="absolute inset-0 bg-black/90 backdrop-blur-xs flex flex-col items-center justify-center text-center p-6 space-y-3 z-20 animate-in zoom-in-95 duration-150">
                   <div className="w-16 h-16 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center shadow-lg border border-emerald-500/40">
                     <CheckCircle size={36} className="animate-bounce" />
                   </div>
                   <div>
                     <h4 className="font-black text-sm text-white uppercase tracking-wide">
-                      {language === 'ca' ? "Codi enviat correctament" : "Código enviado correctamente"}
+                      {language === 'ca' ? "Codi rebut per l'ordinador" : "Código recibido por el ordenador"}
                     </h4>
                     <p className="text-xs font-mono text-emerald-400 font-bold mt-1 bg-emerald-950/60 px-3 py-1 rounded-lg inline-block border border-emerald-500/30">
                       {lastScannedCode}
                     </p>
                   </div>
                   <p className="text-[11px] text-zinc-400 font-sans">
-                    {language === 'ca' ? "A punt per al següent escaneig..." : "Listo para el siguiente escaneo..."}
+                    {language === 'ca' ? "Cercant inscripció..." : "Buscando inscripción..."}
                   </p>
                 </div>
-              )}
-
-              {transmitStatus === 'error' && (
-                <div className="absolute inset-0 bg-black/90 backdrop-blur-xs flex flex-col items-center justify-center text-center p-6 space-y-2 z-20 animate-in zoom-in-95 duration-150">
-                  <div className="w-14 h-14 rounded-full bg-rose-500/20 text-rose-400 flex items-center justify-center">
+              ) : transmitStatus === 'error' ? (
+                <div className="absolute inset-0 bg-rose-950/92 backdrop-blur-xs flex flex-col items-center justify-center text-center p-6 space-y-3 z-20 animate-in zoom-in-95 duration-150">
+                  <div className="w-14 h-14 rounded-full bg-rose-500/25 text-rose-300 flex items-center justify-center border border-rose-400/40">
                     <AlertTriangle size={32} />
                   </div>
-                  <h4 className="font-black text-xs text-white uppercase">
-                    {language === 'ca' ? "Error en enviar el codi" : "Error al enviar el código"}
+                  <h4 className="font-black text-sm text-rose-200 leading-snug px-2">
+                    {scanErrorMessage || (language === 'ca' ? "L'ordinador no ha rebut el codi. Torna a escanejar." : "El ordenador no ha recibido el código. Vuelve a escanear.")}
                   </h4>
-                  <p className="text-[11px] text-zinc-400">
-                    {language === 'ca' ? "Torneu-ho a provar" : "Vuelva a intentarlo"}
-                  </p>
                 </div>
-              )}
+              ) : null}
             </div>
+
+            {/* Always show last scanned QR text underneath in small monospace */}
+            {lastScannedCode && (
+              <div className="mt-2.5 w-full max-w-[340px] px-3 py-1.5 bg-zinc-900/90 border border-zinc-800 rounded-xl text-center">
+                <span className="text-[11px] font-mono text-zinc-400 break-all">
+                  {language === 'ca' ? 'Últim QR llegit: ' : 'Último QR leído: '}
+                  <strong className="text-zinc-200">{lastScannedCode}</strong>
+                </span>
+              </div>
+            )}
 
             {/* Camera Controls Bar: Status badge + Detener/Reintentar */}
             <div className="flex items-center justify-between gap-2 mt-3 w-full max-w-[340px]">

@@ -86,6 +86,7 @@ interface AdminDashboardProps {
   onSaveInscripcio?: (updatedReg: Inscripcio) => void;
   onRefreshInscripcions?: () => Promise<any>;
   scannerConnected?: boolean;
+  scannerReconnecting?: boolean;
   pendingScansCount?: number;
   onOpenScannerPanel?: () => void;
   onDisconnectScanner?: () => void;
@@ -111,6 +112,7 @@ export default function AdminDashboard({
   onSaveInscripcio,
   onRefreshInscripcions,
   scannerConnected = false,
+  scannerReconnecting = false,
   pendingScansCount = 0,
   onOpenScannerPanel,
   onDisconnectScanner
@@ -1710,18 +1712,30 @@ export default function AdminDashboard({
         </button>
       </div>
 
-      {/* Connected remote mobile scanner status bar */}
-      {scannerConnected && (
+      {/* Connected / reconnecting remote mobile scanner status bar */}
+      {(scannerConnected || scannerReconnecting) && (
         <div
-          className="bg-emerald-950/90 border border-emerald-500/40 rounded-2xl px-4 py-3 text-white shadow-md flex flex-wrap items-center justify-between gap-3"
+          className={`rounded-2xl px-4 py-3 text-white shadow-md flex flex-wrap items-center justify-between gap-3 border ${
+            scannerConnected
+              ? 'bg-emerald-950/90 border-emerald-500/40'
+              : 'bg-amber-950/90 border-amber-500/40'
+          }`}
           id="dashboard-scanner-connected-bar"
         >
           <div className="flex flex-wrap items-center gap-2.5">
-            <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-            <span className="text-xs sm:text-sm font-bold text-emerald-100">
-              {language === 'ca'
-                ? '📱 Mòbil connectat — a punt per escanejar'
-                : '📱 Móvil conectado — listo para escanear'}
+            <span className={`w-2.5 h-2.5 rounded-full animate-pulse shrink-0 ${
+              scannerConnected ? 'bg-emerald-400' : 'bg-amber-400'
+            }`} />
+            <span className={`text-xs sm:text-sm font-bold ${
+              scannerConnected ? 'text-emerald-100' : 'text-amber-100'
+            }`}>
+              {scannerConnected
+                ? (language === 'ca'
+                    ? '📱 Mòbil connectat — a punt per escanejar'
+                    : '📱 Móvil conectado — listo para escanear')
+                : (language === 'ca'
+                    ? '📱 Mòbil sense senyal — reconnectant…'
+                    : '📱 Móvil sin señal — reconectando…')}
             </span>
             {pendingScansCount > 0 && (
               <span className="px-2.5 py-0.5 rounded-full bg-amber-400/20 border border-amber-400/40 text-amber-200 font-mono text-[11px] font-bold">
@@ -1736,7 +1750,11 @@ export default function AdminDashboard({
             <button
               type="button"
               onClick={() => (onOpenScannerPanel ? onOpenScannerPanel() : onGoToScanner(false))}
-              className="text-xs bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-3.5 py-2 rounded-xl transition flex items-center gap-1.5 cursor-pointer shadow-sm"
+              className={`text-xs text-white font-bold px-3.5 py-2 rounded-xl transition flex items-center gap-1.5 cursor-pointer shadow-sm ${
+                scannerConnected
+                  ? 'bg-emerald-600 hover:bg-emerald-500'
+                  : 'bg-amber-600 hover:bg-amber-500'
+              }`}
               id="btn-dashboard-open-scanner-panel"
             >
               <QrCode size={14} />

@@ -1599,6 +1599,7 @@ export default function App() {
                   isLoadingInscripcions={isLoadingInscripcions}
                   inscripcionsError={inscripcionsError}
                   scannerConnected={scannerConnectedCount > 0}
+                  scannerReconnecting={scannerBackgroundActive && scannerConnectedCount === 0}
                   pendingScansCount={pendingScans.length}
                   onOpenScannerPanel={() => {
                     setOpenPairingModalOnScanner(false);
@@ -1607,6 +1608,10 @@ export default function App() {
                   }}
                   onDisconnectScanner={() => {
                     window.dispatchEvent(new Event('tast:disconnect-all-scanners'));
+                    setTimeout(() => {
+                      setScannerBackgroundActive(false);
+                      setScannerConnectedCount(0);
+                    }, 350);
                   }}
                   onSelectInscripcio={(id) => {
                     setActiveScannedRecord(null);
@@ -1709,9 +1714,6 @@ export default function App() {
               }}
               onConnectionCountChange={(n) => {
                 setScannerConnectedCount(n);
-                if (n === 0) {
-                  setScannerBackgroundActive(false);
-                }
               }}
               onScanError={(message) => {
                 showToast(message, 'error', 4000);

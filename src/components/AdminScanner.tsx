@@ -357,9 +357,35 @@ export default function AdminScanner({
     rawCode: string, 
     mobileName: string, 
     mobileId: string, 
-    scanId: string
+    scanId: string,
+    sourceSessionId?: string
   ) => {
     if (!rawCode) return;
+
+    // Helper to send scan_result back to the mobile over Realtime
+    const sendScanResult = (payload: {
+      scanId: string;
+      found: boolean;
+      nombre: string | null;
+      code: string;
+    }) => {
+      let targetSessionId = sourceSessionId;
+      if (!targetSessionId) {
+        sessionsRef.current.forEach((sess, sId) => {
+          if (sess.mobileId === mobileId || sess.mobileName === mobileName) {
+            targetSessionId = sId;
+          }
+        });
+      }
+      const ch = targetSessionId ? realtimeChannelsRef.current.get(targetSessionId) : null;
+      if (ch) {
+        ch.send({
+          type: 'broadcast',
+          event: 'scan_result',
+          payload
+        }).catch(() => {});
+      }
+    };
 
     // Deduplicate: If this scanId was already handled, ignore duplicate
     if (processedScanIdsRef.current.has(scanId)) {
@@ -387,6 +413,12 @@ export default function AdminScanner({
         message: invalidMsg,
         code: rawCode,
         mobileName
+      });
+      sendScanResult({
+        scanId,
+        found: false,
+        nombre: null,
+        code: rawCode
       });
       if (hiddenRef.current) {
         onScanErrorRef.current?.(invalidMsg);
@@ -417,6 +449,13 @@ export default function AdminScanner({
     });
 
     if (record) {
+      const coupleName = `${record.c1Nom} & ${record.c2Nom}`;
+      sendScanResult({
+        scanId,
+        found: true,
+        nombre: coupleName,
+        code: record.codiSeguiment || validatedCode
+      });
       // Success sound
       playBeep(980, 0.15);
       setTimeout(() => playBeep(1320, 0.12), 100);
@@ -476,6 +515,12 @@ export default function AdminScanner({
 
     } else {
       // Not found in database
+      sendScanResult({
+        scanId,
+        found: false,
+        nombre: null,
+        code: validatedCode
+      });
       playBeep(300, 0.3, 'square');
       const notFoundMsg = language === 'ca'
         ? `[${mobileName}] No s'ha trobat cap inscripció amb el codi: "${validatedCode}"`
@@ -584,23 +629,69 @@ export default function AdminScanner({
                 return next;
               });
             })
+            .on('broadcast', { event: 'heartbeat' }, (msg: any) => {
+              if (!isComponentMounted.current) return;
+              const payload = msg?.payload;
+              const currentSess = sessionsRef.current.get(session.sessionId);
+              if (payload?.syncKey && currentSess?.syncKey && payload.syncKey !== currentSess.syncKey) {
+                return;
+              }
+              const now = Date.now();
+              setSessions(prev => {
+                const next = new Map<string, MobileScannerSession>(prev);
+                const curr: MobileScannerSession | undefined = next.get(session.sessionId);
+                if (curr) {
+                  next.set(session.sessionId, {
+                    ...curr,
+                    status: 'connectat',
+                    lastPingMobile: now,
+                    connectedAt: curr.connectedAt || now
+                  });
+                }
+                return next;
+              });
+            })
             .on('broadcast', { event: 'scanned_code' }, (msg: any) => {
               if (!isComponentMounted.current) return;
               const payload = msg?.payload;
               const code = payload?.code;
-              const sId = payload?.sessionId || session.sessionId;
               const mId = payload?.mobileId || session.mobileId;
               const mName = payload?.mobileName || session.mobileName;
               const scanId = payload?.scanId || `scan_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
 
-              // Security check: only accept scans matching this session's syncKey or sessionId
-              if (payload?.syncKey && payload.syncKey !== session.syncKey) {
+              // Security check: only accept scans matching this session's current syncKey
+              const currentSess = sessionsRef.current.get(session.sessionId);
+              const expectedSyncKey = currentSess?.syncKey || session.syncKey;
+              if (payload?.syncKey && payload.syncKey !== expectedSyncKey) {
                 console.warn('[SCANNER PC] Rejected scan with mismatched syncKey');
                 return;
               }
 
+              // Record mobile activity on any Realtime broadcast
+              const now = Date.now();
+              setSessions(prev => {
+                const next = new Map<string, MobileScannerSession>(prev);
+                const curr: MobileScannerSession | undefined = next.get(session.sessionId);
+                if (curr) {
+                  next.set(session.sessionId, {
+                    ...curr,
+                    status: 'connectat',
+                    lastPingMobile: now,
+                    connectedAt: curr.connectedAt || now
+                  });
+                }
+                return next;
+              });
+
+              // Immediately send scan_ack back to mobile before DB lookup
+              channel.send({
+                type: 'broadcast',
+                event: 'scan_ack',
+                payload: { scanId, received: true }
+              }).catch(() => {});
+
               if (code) {
-                handleIncomingScanRef.current(code, mName, mId, scanId);
+                handleIncomingScanRef.current(code, mName, mId, scanId, session.sessionId);
               }
             })
             .subscribe((status) => {
@@ -628,13 +719,38 @@ export default function AdminScanner({
     }
   }, [sessions]);
 
+  // Watchdog: mark a connected session as 'desconnectat' ONLY if no Realtime heartbeat/broadcast arrives for 90s
+  useEffect(() => {
+    const watchdogInterval = setInterval(() => {
+      if (!isComponentMounted.current) return;
+      const now = Date.now();
+      setSessions(prev => {
+        let changed = false;
+        const next = new Map<string, MobileScannerSession>(prev);
+        next.forEach((sess, sId) => {
+          if (sess.status === 'connectat') {
+            const lastActivity = sess.lastPingMobile || sess.connectedAt || 0;
+            if (lastActivity > 0 && now - lastActivity > 90_000) {
+              next.set(sId, { ...sess, status: 'desconnectat' });
+              changed = true;
+            }
+          }
+        });
+        return changed ? next : prev;
+      });
+    }, 10_000);
+
+    return () => clearInterval(watchdogInterval);
+  }, []);
+
   const hasActiveScannerSession = useMemo(() => {
     return Array.from(sessions.values()).some(
       (s: MobileScannerSession) => s.status !== 'desconnectat' && s.status !== 'caducat'
     );
   }, [sessions]);
 
-  // Polling fallback (every 3000ms) ONLY while at least one scanner session is active and tab is visible
+  // Polling fallback (every 3000ms) ONLY to recover scans/codes if Realtime missed them.
+  // NEVER change session connection status from pc_poll (Vercel serverless memory is ephemeral).
   useEffect(() => {
     if (!hasActiveScannerSession) {
       return;
@@ -655,40 +771,21 @@ export default function AdminScanner({
           if (!isComponentMounted.current) return;
 
           if (res.ok) {
-            // Update status if serverless has newer status
-            if (res.status) {
-              setSessions(prev => {
-                const next = new Map<string, MobileScannerSession>(prev);
-                const cur: MobileScannerSession | undefined = next.get(sess.sessionId);
-                if (cur) {
-                  let mappedStatus: MobileConnectionStatus = cur.status;
-                  if (res.status === 'movil_conectado') mappedStatus = 'connectat';
-                  else if (res.status === 'movil_desconectado') mappedStatus = 'desconnectat';
-                  else if (res.status === 'sesion_caducada') mappedStatus = 'caducat';
-
-                  if (mappedStatus !== cur.status) {
-                    next.set(sess.sessionId, { ...cur, status: mappedStatus });
-                  }
-                }
-                return next;
-              });
-            }
-
-            // Process any scans from serverless scan queue
+            // Ignore res.status completely — connection state is driven exclusively by Supabase Realtime
             if (Array.isArray(res.scans) && res.scans.length > 0) {
               for (const queued of res.scans) {
                 const scanId = queued.scanId || `queued_${queued.code}_${queued.timestamp}`;
                 const mName = sess.mobileName;
                 const mId = queued.mobileId || sess.mobileId;
-                handleIncomingScanRef.current(queued.code, mName, mId, scanId);
+                handleIncomingScanRef.current(queued.code, mName, mId, scanId, sess.sessionId);
               }
             } else if (res.code) {
               const scanId = `api_scan_${Date.now()}_${res.code}`;
-              handleIncomingScanRef.current(res.code, sess.mobileName, sess.mobileId, scanId);
+              handleIncomingScanRef.current(res.code, sess.mobileName, sess.mobileId, scanId, sess.sessionId);
             }
           }
         } catch {
-          // network offline silent
+          // silent fallback
         }
       }
     }, 3000);
