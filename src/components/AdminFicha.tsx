@@ -50,6 +50,7 @@ interface AdminFichaProps {
   registration: Inscripcio;
   allInscripcions?: Inscripcio[];
   config?: SistemaConfig;
+  userRole?: 'admin' | 'staff' | null;
   onBack: () => void;
   onSave: (updatedRecord: Inscripcio, modifiedFields?: Record<string, any>) => Promise<any> | void;
   onRefresh?: () => Promise<any> | void;
@@ -90,7 +91,8 @@ function didEmailRelevantFieldsChange(initial: Inscripcio, current: Inscripcio):
   return false;
 }
 
-export default function AdminFicha({ registration, allInscripcions = [], config, onBack, onSave, onRefresh }: AdminFichaProps) {
+export default function AdminFicha({ registration, allInscripcions = [], config, userRole, onBack, onSave, onRefresh }: AdminFichaProps) {
+  const isStaff = userRole === 'staff';
   const { language, t } = useLanguage();
   const [codiSeguiment, setCodiSeguiment] = useState<string>(registration.codiSeguiment || '');
   const [categoria, setCategoria] = useState<CategoriaParella>(registration.categoria);
@@ -886,6 +888,7 @@ export default function AdminFicha({ registration, allInscripcions = [], config,
   };
 
   const handleRemovePagament = (id: string) => {
+    if (isStaff) return;
     const confirmMsg = language === 'ca'
       ? "Segur que voleu eliminar aquest pagament registrat?"
       : "¿Seguro que desea eliminar este pago registrado?";
@@ -2520,15 +2523,17 @@ export default function AdminFicha({ registration, allInscripcions = [], config,
                             )}
                           </div>
 
-                          <button
-                            type="button"
-                            onClick={() => handleRemovePagament(p.id)}
-                            className="p-1.5 text-zinc-500 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-colors cursor-pointer shrink-0"
-                            title={language === 'ca' ? "Eliminar aquest pagament" : "Eliminar este pago"}
-                            id={`btn-remove-pagament-${p.id}`}
-                          >
-                            <Trash2 size={13} />
-                          </button>
+                          {!isStaff && (
+                            <button
+                              type="button"
+                              onClick={() => handleRemovePagament(p.id)}
+                              className="p-1.5 text-zinc-500 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-colors cursor-pointer shrink-0"
+                              title={language === 'ca' ? "Eliminar aquest pagament" : "Eliminar este pago"}
+                              id={`btn-remove-pagament-${p.id}`}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          )}
                         </div>
                       );
                     })}

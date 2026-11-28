@@ -7,10 +7,10 @@ import React, { useState, useEffect } from 'react';
 import { motion } from 'motion/react';
 import { Lock, User, AlertCircle, ArrowLeft, Eye, EyeOff, Sparkle } from 'lucide-react';
 import { useLanguage } from '../LanguageContext';
-import { supabase, isSupabaseConfigured, checkCurrentUserIsAdmin } from '../supabaseClient';
+import { supabase, isSupabaseConfigured, getCurrentUserRole } from '../supabaseClient';
 
 interface AdminLoginProps {
-  onLoginSuccess: () => void;
+  onLoginSuccess: (role?: 'admin' | 'staff') => void;
   onBackToPublic: () => void;
 }
 
@@ -43,19 +43,19 @@ export default function AdminLogin({ onLoginSuccess, onBackToPublic }: AdminLogi
       if (savedUser && !username) setUsername(savedUser);
     }
 
-    // Auto-detect existing active admin session
+    // Auto-detect existing active admin or staff session
     if (isSupabaseConfigured && supabase) {
-      supabase.auth.getSession().then(async ({ data: { session }, error }) => {
+      supabase.auth.getSession().then(async ({ data: { session } }) => {
         if (session?.user) {
           console.log('[AdminLogin Diagnostic] Sessió prèvia detectada:', {
             uid: session.user.id,
             email: session.user.email,
             sessionExists: true
           });
-          const isAdmin = await checkCurrentUserIsAdmin(session.user.id);
-          if (isAdmin) {
-            console.log('[AdminLogin Diagnostic] Usuari reconegut com a administrador. Accés concedit.');
-            onLoginSuccess();
+          const role = await getCurrentUserRole(session.user.id);
+          if (role === 'admin' || role === 'staff') {
+            console.log(`[AdminLogin Diagnostic] Usuari reconegut amb rol '${role}'. Accés concedit.`);
+            onLoginSuccess(role);
           }
         }
       }).catch(err => console.warn('[AdminLogin Diagnostic] Error verificant sessió prèvia:', err));
@@ -97,14 +97,14 @@ export default function AdminLogin({ onLoginSuccess, onBackToPublic }: AdminLogi
             sessionExists: !!data.session
           });
 
-          const isAdmin = await checkCurrentUserIsAdmin(data.user?.id);
-          if (!isAdmin) {
-            console.warn('[AdminLogin Diagnostic] L\'usuari no té el rol admin a public.profiles:', data.user?.email);
+          const role = await getCurrentUserRole(data.user?.id);
+          if (!role) {
+            console.warn('[AdminLogin Diagnostic] L\'usuari no té rol admin ni staff a public.profiles:', data.user?.email);
             await supabase.auth.signOut();
             setIsVerifying(false);
             setErrorError(language === 'ca'
-              ? "Accés denegat: El teu compte d'usuari no té privilegis d'administrador."
-              : "Acceso denegado: Tu cuenta de usuario no tiene privilegios de administrador.");
+              ? "Accés denegat: el teu compte no té permís per entrar a Secretaria. Demana a un administrador que et doni accés."
+              : "Acceso denegado: tu cuenta no tiene permiso para entrar en Secretaría. Pide a un administrador que te dé acceso.");
             return;
           }
 
@@ -119,7 +119,7 @@ export default function AdminLogin({ onLoginSuccess, onBackToPublic }: AdminLogi
           localStorage.removeItem('tast_saved_password');
 
           setIsVerifying(false);
-          onLoginSuccess();
+          onLoginSuccess(role);
         }
       } else {
         setIsVerifying(false);

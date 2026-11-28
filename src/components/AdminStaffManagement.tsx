@@ -418,8 +418,16 @@ export const AdminStaffManagement: React.FC<AdminStaffManagementProps> = ({
                   onChange={(e) => setRole(e.target.value as 'admin' | 'staff')}
                   className="w-full bg-zinc-50 text-zinc-900 border border-zinc-200 focus:border-[#ff0090] focus:bg-white rounded-xl px-3 py-2 text-xs font-bold focus:outline-none cursor-pointer"
                 >
-                  <option value="admin">👑 Admin (Accés i Control Total a public.profiles)</option>
-                  <option value="staff">👥 Staff (Personal d'Entrega i Taules)</option>
+                  <option value="admin">
+                    {language === 'ca'
+                      ? "👑 Admin — Accés total (configuració, esborrar, gestionar usuaris)"
+                      : "👑 Admin — Acceso total (configuración, borrar, gestionar usuarios)"}
+                  </option>
+                  <option value="staff">
+                    {language === 'ca'
+                      ? "👥 Staff — Fitxes, cobraments, escàner i DNIs (no pot esborrar ni configurar)"
+                      : "👥 Staff — Fichas, cobros, escáner y DNIs (no puede borrar ni configurar)"}
+                  </option>
                 </select>
               </div>
 

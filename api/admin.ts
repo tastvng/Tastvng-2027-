@@ -253,7 +253,7 @@ export default async function adminHandler(req: any, res: any) {
       console.warn("[/api/admin] Warning checking caller profile:", callerProfileErr.message);
     }
 
-    const callerRole = callerProfile?.role || userData.user.user_metadata?.role;
+    const callerRole = callerProfile?.role;
     if (callerRole !== 'admin') {
       return sendJson(res, 403, {
         ok: false,
@@ -306,9 +306,7 @@ export default async function adminHandler(req: any, res: any) {
 
         const users: SanitizedAdminUser[] = (authUsersData.users || []).map((u) => {
           const p = profileMap.get(u.id);
-          const resolvedRole: 'admin' | 'staff' = p?.role === 'admin'
-            ? 'admin'
-            : (p?.role === 'staff' ? 'staff' : (u.user_metadata?.role === 'admin' ? 'admin' : 'staff'));
+          const resolvedRole: 'admin' | 'staff' = p?.role === 'admin' ? 'admin' : 'staff';
           
           const fullName = String(u.user_metadata?.full_name || u.user_metadata?.name || u.email?.split('@')[0] || 'Usuari').trim();
           const isBanned = Boolean(u.banned_until && new Date(u.banned_until).getTime() > Date.now());
@@ -445,8 +443,8 @@ export default async function adminHandler(req: any, res: any) {
         const newUser = createData.user;
         const now = new Date().toISOString();
 
-        // Save or update role in public.profiles table (profiles_role_check enforces 'admin' or 'user')
-        const dbRole = role === 'admin' ? 'admin' : 'user';
+        // Save or update authoritative role ('admin' or 'staff') in public.profiles table
+        const dbRole = role === 'admin' ? 'admin' : 'staff';
         const { error: profileUpsertError } = await supabaseAdmin
           .from('profiles')
           .upsert({
@@ -538,7 +536,7 @@ export default async function adminHandler(req: any, res: any) {
           }
 
           const now = new Date().toISOString();
-          const dbRole = role === 'admin' ? 'admin' : 'user';
+          const dbRole = role === 'admin' ? 'admin' : 'staff';
           const { error: profUpdateErr } = await supabaseAdmin
             .from('profiles')
             .upsert({

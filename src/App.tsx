@@ -67,7 +67,7 @@ import {
   deleteSupabaseInscripcion, 
   deleteMultipleSupabaseInscripciones, 
   clearAllSupabaseInscripciones,
-  checkCurrentUserIsAdmin,
+  getCurrentUserRole,
   fetchAdminUsers
 } from './supabaseClient';
 
@@ -343,6 +343,7 @@ export default function App() {
   const [activeRegistration, setActiveRegistration] = useState<Inscripcio | null>(null);
   const [editId, setEditId] = useState<string | null>(null);
   const [isAdminLoggedIn, setIsAdminLoggedIn] = useState<boolean>(false);
+  const [userRole, setUserRole] = useState<'admin' | 'staff' | null>(null);
 
   // Practical guidance card hours state (marked pending until confirmed by Junta)
   const [hoursConfig, setHoursConfig] = useState({
@@ -605,21 +606,27 @@ export default function App() {
       });
       if (!session) {
         setIsAdminLoggedIn(false);
+        setUserRole(null);
         return;
       }
-      const isAdmin = await checkCurrentUserIsAdmin(session.user?.id);
-      console.log('[App.tsx Diagnostic Admin Check]:', {
+      const role = await getCurrentUserRole(session.user?.id);
+      const hasAccess = role === 'admin' || role === 'staff';
+      console.log('[App.tsx Diagnostic Role Check]:', {
         uid: session.user.id,
         email: session.user.email,
-        isAdmin
+        role
       });
-      setIsAdminLoggedIn(isAdmin);
-      if (!isAdmin && ['admin-dashboard', 'admin-ficha', 'admin-config', 'admin-scanner'].includes(viewRef.current)) {
+      setIsAdminLoggedIn(hasAccess);
+      setUserRole(role);
+      if (!hasAccess && ['admin-dashboard', 'admin-ficha', 'admin-config', 'admin-scanner'].includes(viewRef.current)) {
         setView('login');
+      } else if (role === 'staff' && viewRef.current === 'admin-config') {
+        setView('admin-dashboard');
       }
     }).catch(err => {
       console.warn("Failed to get Supabase session:", err);
       setIsAdminLoggedIn(false);
+      setUserRole(null);
     });
 
     // Listen to auth changes with clean subscription (single listener on mount)
@@ -631,25 +638,30 @@ export default function App() {
       });
       if (!session) {
         setIsAdminLoggedIn(false);
+        setUserRole(null);
         if (['admin-dashboard', 'admin-ficha', 'admin-config', 'admin-scanner'].includes(viewRef.current)) {
           setView('login');
         }
         return;
       }
 
-      const isAdmin = await checkCurrentUserIsAdmin(session.user?.id);
-      console.log('[App.tsx Auth Event Admin Check]:', {
+      const role = await getCurrentUserRole(session.user?.id);
+      const hasAccess = role === 'admin' || role === 'staff';
+      console.log('[App.tsx Auth Event Role Check]:', {
         uid: session.user.id,
         email: session.user.email,
-        isAdmin
+        role
       });
-      setIsAdminLoggedIn(isAdmin);
-      if (isAdmin) {
+      setIsAdminLoggedIn(hasAccess);
+      setUserRole(role);
+      if (hasAccess) {
         if (viewRef.current === 'login') {
+          setView('admin-dashboard');
+        } else if (role === 'staff' && viewRef.current === 'admin-config') {
           setView('admin-dashboard');
         }
       } else {
-        // Authenticated but NOT admin
+        // Authenticated but neither admin nor staff
         if (['admin-dashboard', 'admin-ficha', 'admin-config', 'admin-scanner'].includes(viewRef.current)) {
           setView('login');
         }
@@ -660,6 +672,13 @@ export default function App() {
       subscription.unsubscribe();
     };
   }, []);
+
+  // Guard: staff users cannot access admin-config view
+  useEffect(() => {
+    if (userRole === 'staff' && view === 'admin-config') {
+      setView('admin-dashboard');
+    }
+  }, [userRole, view]);
 
   // Lazy-load inscriptions ONLY when logged in to protect participant privacy
   useEffect(() => {
@@ -1261,10 +1280,13 @@ export default function App() {
     }
   };
 
-  const handleAdminLogin = (rememberMe: boolean = false) => {
+  const handleAdminLogin = (role?: 'admin' | 'staff') => {
     setIsAdminLoggedIn(true);
+    if (role) {
+      setUserRole(role);
+    }
     setView('admin-dashboard');
-    addLog("Sessió d'administrador iniciada correctament.");
+    addLog("Sessió de secretaria iniciada correctament.");
   };
 
   const handleAdminLogout = async () => {
@@ -1276,12 +1298,13 @@ export default function App() {
       }
     }
     setIsAdminLoggedIn(false);
+    setUserRole(null);
     setInscripcions([]);
     setView(portadaConfig.activa ? 'portada' : 'public');
     addLog("Sessió de secretaria tancada de manera segura.");
   };
 
-  // Dynamic Staff state to update header visual dynamically from Supabase Auth + profiles
+  // Dynamic Staff state to update header visual dynamically from Supabase Auth + profiles (admin only)
   const [staffCount, setStaffCount] = useState<number>(0);
   useEffect(() => {
     // Clear obsolete fake staff cache from localStorage
@@ -1290,7 +1313,7 @@ export default function App() {
     } catch {}
 
     const refreshStaffCount = async () => {
-      if (!isAdminLoggedIn) return;
+      if (!isAdminLoggedIn || userRole !== 'admin') return;
       try {
         const res = await fetchAdminUsers();
         if (res.users && Array.isArray(res.users)) {
@@ -1301,11 +1324,14 @@ export default function App() {
       }
     };
 
-    if (isAdminLoggedIn) {
+    if (isAdminLoggedIn && userRole === 'admin') {
       refreshStaffCount();
+    } else {
+      setStaffCount(0);
     }
 
     const handleStaffEvent = (e: any) => {
+      if (userRole !== 'admin') return;
       if (e?.detail?.count !== undefined) {
         setStaffCount(e.detail.count);
       } else {
@@ -1317,7 +1343,7 @@ export default function App() {
     return () => {
       window.removeEventListener('staffChanged', handleStaffEvent);
     };
-  }, [isAdminLoggedIn]);
+  }, [isAdminLoggedIn, userRole]);
 
   useEffect(() => {
     document.title = `Inscripcions El Tast ${activeYear} — Secretariat Digital`;
@@ -1394,8 +1420,8 @@ export default function App() {
           </div>
         </div>
 
-        {/* Dynamic Staff Quick Indicator matchingFocused CSS Selector */}
-        {isAdminLoggedIn && (
+        {/* Dynamic Staff Quick Indicator matchingFocused CSS Selector (admin only) */}
+        {isAdminLoggedIn && userRole === 'admin' && (
           <div className="hidden sm:flex items-center gap-2 px-3 py-1 bg-white/5 border border-white/10 rounded-lg text-[10px] text-zinc-400 font-mono">
             <ShieldCheck size={12} className="text-fuchsia-500 animate-pulse" />
             <span>{t('staff_count', { count: staffCount })}</span>
@@ -1563,6 +1589,7 @@ export default function App() {
                 <AdminDashboard 
                   inscripcions={inscripcions}
                   config={config}
+                  userRole={userRole}
                   isLoadingInscripcions={isLoadingInscripcions}
                   inscripcionsError={inscripcionsError}
                   onSelectInscripcio={(id) => {
@@ -1575,7 +1602,11 @@ export default function App() {
                     setPreviousAdminView('admin-dashboard');
                     setView('admin-scanner');
                   }}
-                  onGoToConfig={() => setView('admin-config')}
+                  onGoToConfig={() => {
+                    if (userRole !== 'staff') {
+                      setView('admin-config');
+                    }
+                  }}
                   onLogout={handleAdminLogout}
                   onAddLog={addLog}
                   onDeleteInscripcio={deleteRegistration}
@@ -1594,6 +1625,7 @@ export default function App() {
                 registration={activeScannedRecord && activeScannedRecord.id === editId ? activeScannedRecord : (inscripcions.find(i => i.id === editId) || activeScannedRecord!)}
                 allInscripcions={inscripcions}
                 config={config}
+                userRole={userRole}
                 onBack={() => {
                   setEditId(null);
                   setView(previousAdminView || 'admin-dashboard');
@@ -1603,10 +1635,11 @@ export default function App() {
               />
             )}
 
-            {/* 6. System Prices & custom questionnaire togglers config */}
-            {view === 'admin-config' && (
+            {/* 6. System Prices & custom questionnaire togglers config (admin only) */}
+            {view === 'admin-config' && userRole !== 'staff' && (
               <AdminConfig 
                 config={config}
+                userRole={userRole}
                 onBack={() => setView('admin-dashboard')}
                 onSave={saveConfig}
                 onResetConfig={handleResetConfig}

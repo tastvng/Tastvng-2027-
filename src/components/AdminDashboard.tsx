@@ -62,12 +62,13 @@ import { calculateInscriptionOrderBreakdown, validateInscriptionTotal, getPartic
 import { getPaymentSummary, metodesTexto, formatEuro } from '../utils/paymentCalculations';
 import { buildUnifiedEmailHtml } from '../utils/ticketGenerator';
 import { getEntityConfigSync, fetchLiveEntityConfig } from '../utils/entityConfig';
-import { getDniSignedUrl } from '../supabaseClient';
+import { getDniSignedUrl, supabase } from '../supabaseClient';
 import { AdminManualRegistrationModal } from './AdminManualRegistrationModal';
 
 interface AdminDashboardProps {
   inscripcions: Inscripcio[];
   config: SistemaConfig;
+  userRole?: 'admin' | 'staff' | null;
   isLoadingInscripcions?: boolean;
   inscripcionsError?: string | null;
   onSelectInscripcio: (id: string) => void;
@@ -88,6 +89,7 @@ interface AdminDashboardProps {
 export default function AdminDashboard({ 
   inscripcions, 
   config,
+  userRole = null,
   isLoadingInscripcions = false,
   inscripcionsError = null,
   onSelectInscripcio, 
@@ -104,9 +106,11 @@ export default function AdminDashboard({
   onSaveInscripcio,
   onRefreshInscripcions
 }: AdminDashboardProps) {
+  const isStaff = userRole === 'staff';
   const { language, t } = useLanguage();
   const activeYear = useActiveYear();
   const { showToast } = useToast();
+  const [greetingFirstName, setGreetingFirstName] = useState<string | null>(null);
   
   // Refreshing state for inscriptions
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -183,8 +187,44 @@ export default function AdminDashboard({
   const [staffCount, setStaffCount] = useState<number>(3);
   const [inscriptionDeleteConfirmId, setInscriptionDeleteConfirmId] = useState<string | null>(null);
 
-  // Synchronize administrative configurations with Supabase Settings & Server Status
+  // Fetch current user's first name for personalized greeting (never saved in localStorage)
   useEffect(() => {
+    let isMounted = true;
+    if (!supabase) return;
+    supabase.auth.getUser()
+      .then(({ data, error }) => {
+        if (!isMounted || error || !data?.user) return;
+        const user = data.user;
+        const rawName = String(
+          user.user_metadata?.full_name ||
+          user.user_metadata?.name ||
+          (user.email ? user.email.split('@')[0] : '')
+        ).trim();
+        if (!rawName) return;
+        const firstName = rawName.split(/\s+/)[0];
+        if (firstName) {
+          setGreetingFirstName(firstName);
+        }
+      })
+      .catch(() => {
+        // Silent failure: do not render greeting
+      });
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  // Ensure staff users remain on allowed tabs only
+  useEffect(() => {
+    if (isStaff && (activePanelTab === 'smtp' || activePanelTab === 'xarxes' || activePanelTab === 'personalitzacio')) {
+      setActivePanelTab('inscripcions');
+    }
+  }, [isStaff, activePanelTab]);
+
+  // Synchronize administrative configurations with Supabase Settings & Server Status (admin only)
+  useEffect(() => {
+    if (isStaff) return;
+
     // Check server SMTP configuration status securely
     fetch('/api/email?action=status')
       .then(r => (r.ok ? r.json() : { configured: false }))
@@ -244,10 +284,11 @@ export default function AdminDashboard({
       }
     }
     loadAdminSettings();
-  }, []);
+  }, [isStaff]);
 
-  // Periodic background retry of pending / failed emails (every 10 minutes only when tab is visible)
+  // Periodic background retry of pending / failed emails (admin only, every 10 minutes only when tab is visible)
   useEffect(() => {
+    if (isStaff) return;
     let isMounted = true;
     const retryPendingEmails = async () => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
@@ -285,7 +326,7 @@ export default function AdminDashboard({
       clearTimeout(initialTimer);
       clearInterval(interval);
     };
-  }, [onRefreshInscripcions]);
+  }, [onRefreshInscripcions, isStaff]);
 
   // Manual confirmation email resender with robust CID logo embedding to prevent blank emails
   const handleResendEmail = async (item: Inscripcio) => {
@@ -1389,12 +1430,38 @@ export default function AdminDashboard({
             T
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <h2 className="font-sans font-black text-lg tracking-tight">
                 {language === 'ca' ? "Panell Secretaria El Tast" : "Panel Secretaría El Tast"}
               </h2>
               <span className="text-[9px] bg-green-500/20 text-green-400 font-bold px-2 py-0.5 rounded uppercase font-mono tracking-wider">ONLINE</span>
+              {userRole === 'admin' && (
+                <span className="text-[9px] bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-500/30 font-bold px-2 py-0.5 rounded uppercase font-mono tracking-wider">
+                  👑 ADMIN
+                </span>
+              )}
+              {userRole === 'staff' && (
+                <span className="text-[9px] bg-blue-500/20 text-blue-300 border border-blue-500/30 font-bold px-2 py-0.5 rounded uppercase font-mono tracking-wider">
+                  👥 STAFF
+                </span>
+              )}
             </div>
+            {greetingFirstName && (() => {
+              const hour = new Date().getHours();
+              let greetingPrefix: string;
+              if (hour >= 6 && hour <= 13) {
+                greetingPrefix = language === 'ca' ? 'Bon dia' : 'Buenos días';
+              } else if (hour >= 14 && hour <= 20) {
+                greetingPrefix = language === 'ca' ? 'Bona tarda' : 'Buenas tardes';
+              } else {
+                greetingPrefix = language === 'ca' ? 'Bona nit' : 'Buenas noches';
+              }
+              return (
+                <p className="text-lg font-bold text-white leading-tight mt-0.5">
+                  {greetingPrefix}, {greetingFirstName} 👋
+                </p>
+              );
+            })()}
             <p className="text-zinc-500 text-xs">
               {language === 'ca' 
                 ? `Gestió i validació d'inscripcions - ${(localStorage.getItem('tast_nom_esdeveniment') || 'Carnaval 2026').replace(/2026/g, activeYear).replace(/2027/g, activeYear)}` 
@@ -1412,26 +1479,30 @@ export default function AdminDashboard({
             <Smartphone size={14} /> {language === 'ca' ? "ENLLAÇAR MÒBIL (QR)" : "ENLAZAR MÓVIL (QR)"}
           </button>
           
-          <button 
-            onClick={onGoToConfig}
-            className="text-xs bg-zinc-900 hover:bg-zinc-850 border border-zinc-800 font-bold px-4 py-2.5 rounded-xl transition flex items-center gap-1.5 cursor-pointer"
-            id="btn-nav-config"
-          >
-            <Sliders size={14} className="text-fuchsia-500" /> {language === 'ca' ? "Preus i Camps" : "Precios y Campos"}
-          </button>
+          {!isStaff && (
+            <button 
+              onClick={onGoToConfig}
+              className="text-xs bg-zinc-900 hover:bg-zinc-850 border border-zinc-800 font-bold px-4 py-2.5 rounded-xl transition flex items-center gap-1.5 cursor-pointer"
+              id="btn-nav-config"
+            >
+              <Sliders size={14} className="text-fuchsia-500" /> {language === 'ca' ? "Preus i Camps" : "Precios y Campos"}
+            </button>
+          )}
 
-          <button 
-            onClick={() => setShowStaffModal(true)}
-            className="text-xs bg-zinc-900 hover:bg-[#ff0090]/15 hover:text-white hover:border-[#ff0090] border border-zinc-800 font-bold px-4 py-2.5 rounded-xl transition-all flex items-center gap-1.5 focus:outline-none shadow-md shadow-fuchsia-500/5 cursor-pointer"
-            id="btn-nav-staff"
-          >
-            <ShieldCheck size={14} className="text-[#ff0090]" /> {language === 'ca' ? "Staff i Administradors" : "Staff y Administradores"}
-            {staffCount > 0 && (
-              <span className="ml-1 px-1.5 py-0.5 bg-[#ff0090]/20 text-[#ff0090] text-[10px] font-mono font-bold rounded-md">
-                {staffCount}
-              </span>
-            )}
-          </button>
+          {!isStaff && (
+            <button 
+              onClick={() => setShowStaffModal(true)}
+              className="text-xs bg-zinc-900 hover:bg-[#ff0090]/15 hover:text-white hover:border-[#ff0090] border border-zinc-800 font-bold px-4 py-2.5 rounded-xl transition-all flex items-center gap-1.5 focus:outline-none shadow-md shadow-fuchsia-500/5 cursor-pointer"
+              id="btn-nav-staff"
+            >
+              <ShieldCheck size={14} className="text-[#ff0090]" /> {language === 'ca' ? "Staff i Administradors" : "Staff y Administradores"}
+              {staffCount > 0 && (
+                <span className="ml-1 px-1.5 py-0.5 bg-[#ff0090]/20 text-[#ff0090] text-[10px] font-mono font-bold rounded-md">
+                  {staffCount}
+                </span>
+              )}
+            </button>
+          )}
 
           <button 
             onClick={onLogout}
@@ -1570,44 +1641,50 @@ export default function AdminDashboard({
           {language === 'ca' ? "Llista d'Inscripcions" : "Lista de Inscripciones"}
         </button>
 
-        <button
-          type="button"
-          onClick={() => setActivePanelTab('smtp')}
-          className={`flex items-center justify-center gap-2 px-5 py-3 text-xs font-black tracking-wide uppercase rounded-xl transition-all cursor-pointer ${
-            activePanelTab === 'smtp'
-              ? 'bg-[#ff0090] text-white shadow-md shadow-fuchsia-500/20'
-              : 'text-zinc-400 hover:text-white hover:bg-zinc-800/60'
-          }`}
-        >
-          <Mail size={14} />
-          {language === 'ca' ? "Configuració SMTP (Correu)" : "Configuración SMTP (Correo)"}
-        </button>
+        {!isStaff && (
+          <button
+            type="button"
+            onClick={() => setActivePanelTab('smtp')}
+            className={`flex items-center justify-center gap-2 px-5 py-3 text-xs font-black tracking-wide uppercase rounded-xl transition-all cursor-pointer ${
+              activePanelTab === 'smtp'
+                ? 'bg-[#ff0090] text-white shadow-md shadow-fuchsia-500/20'
+                : 'text-zinc-400 hover:text-white hover:bg-zinc-800/60'
+            }`}
+          >
+            <Mail size={14} />
+            {language === 'ca' ? "Configuració SMTP (Correu)" : "Configuración SMTP (Correo)"}
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => setActivePanelTab('xarxes')}
-          className={`flex items-center justify-center gap-2 px-5 py-3 text-xs font-black tracking-wide uppercase rounded-xl transition-all cursor-pointer ${
-            activePanelTab === 'xarxes'
-              ? 'bg-[#ff0090] text-white shadow-md shadow-fuchsia-500/20'
-              : 'text-zinc-400 hover:text-white hover:bg-zinc-800/60'
-          }`}
-        >
-          <Share2 size={14} />
-          {language === 'ca' ? "Sincro Socials / Avisos" : "Sincro Socials / Avisos"}
-        </button>
+        {!isStaff && (
+          <button
+            type="button"
+            onClick={() => setActivePanelTab('xarxes')}
+            className={`flex items-center justify-center gap-2 px-5 py-3 text-xs font-black tracking-wide uppercase rounded-xl transition-all cursor-pointer ${
+              activePanelTab === 'xarxes'
+                ? 'bg-[#ff0090] text-white shadow-md shadow-fuchsia-500/20'
+                : 'text-zinc-400 hover:text-white hover:bg-zinc-800/60'
+            }`}
+          >
+            <Share2 size={14} />
+            {language === 'ca' ? "Sincro Socials / Avisos" : "Sincro Socials / Avisos"}
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => setActivePanelTab('personalitzacio')}
-          className={`flex items-center justify-center gap-2 px-5 py-3 text-xs font-black tracking-wide uppercase rounded-xl transition-all cursor-pointer ${
-            activePanelTab === 'personalitzacio'
-              ? 'bg-[#ff0090] text-white shadow-md shadow-fuchsia-500/20'
-              : 'text-zinc-400 hover:text-white hover:bg-zinc-800/60'
-          }`}
-        >
-          <Sliders size={14} />
-          {language === 'ca' ? "Personalització" : "Personalización"}
-        </button>
+        {!isStaff && (
+          <button
+            type="button"
+            onClick={() => setActivePanelTab('personalitzacio')}
+            className={`flex items-center justify-center gap-2 px-5 py-3 text-xs font-black tracking-wide uppercase rounded-xl transition-all cursor-pointer ${
+              activePanelTab === 'personalitzacio'
+                ? 'bg-[#ff0090] text-white shadow-md shadow-fuchsia-500/20'
+                : 'text-zinc-400 hover:text-white hover:bg-zinc-800/60'
+            }`}
+          >
+            <Sliders size={14} />
+            {language === 'ca' ? "Personalització" : "Personalización"}
+          </button>
+        )}
 
         <button
           type="button"
@@ -1654,13 +1731,15 @@ export default function AdminDashboard({
                   <Plus size={15} className="text-[#ff0090]" /> {language === 'ca' ? "Afegir Parella Manual" : "Añadir Pareja Manual"}
                 </button>
 
-                <button 
-                  onClick={exportToExcel}
-                  className="bg-green-600 hover:bg-green-700 text-white font-bold text-xs px-4 py-3 rounded-2xl transition-all shadow flex items-center gap-1.5 cursor-pointer"
-                  id="btn-export-excel"
-                >
-                  <FileSpreadsheet size={15} /> {language === 'ca' ? "Exportar Excel" : "Exportar Excel"}
-                </button>
+                {!isStaff && (
+                  <button 
+                    onClick={exportToExcel}
+                    className="bg-green-600 hover:bg-green-700 text-white font-bold text-xs px-4 py-3 rounded-2xl transition-all shadow flex items-center gap-1.5 cursor-pointer"
+                    id="btn-export-excel"
+                  >
+                    <FileSpreadsheet size={15} /> {language === 'ca' ? "Exportar Excel" : "Exportar Excel"}
+                  </button>
+                )}
 
                 <button 
                   type="button"
@@ -1696,27 +1775,31 @@ export default function AdminDashboard({
                   </button>
                 )}
 
-                <button 
-                  type="button"
-                  onClick={() => setShowDniMigrationModal(true)}
-                  className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs px-4 py-3 rounded-2xl transition-all shadow flex items-center gap-1.5 cursor-pointer"
-                  id="btn-migrate-dnis"
-                  title={language === 'ca' ? "Migrar DNI antics en Base64 a Supabase Storage" : "Migrar DNI antiguos en Base64 a Supabase Storage"}
-                >
-                  <UploadCloud size={15} /> {language === 'ca' ? "Migrar DNI antics" : "Migrar DNI antiguos"}
-                </button>
+                {!isStaff && (
+                  <button 
+                    type="button"
+                    onClick={() => setShowDniMigrationModal(true)}
+                    className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs px-4 py-3 rounded-2xl transition-all shadow flex items-center gap-1.5 cursor-pointer"
+                    id="btn-migrate-dnis"
+                    title={language === 'ca' ? "Migrar DNI antics en Base64 a Supabase Storage" : "Migrar DNI antiguos en Base64 a Supabase Storage"}
+                  >
+                    <UploadCloud size={15} /> {language === 'ca' ? "Migrar DNI antics" : "Migrar DNI antiguos"}
+                  </button>
+                )}
 
-                <button 
-                  type="button"
-                  onClick={() => setShowMediaMigrationModal(true)}
-                  className="bg-fuchsia-600 hover:bg-fuchsia-700 text-white font-bold text-xs px-4 py-3 rounded-2xl transition-all shadow flex items-center gap-1.5 cursor-pointer"
-                  id="btn-migrate-media"
-                  title={language === 'ca' ? "Migrar imatges en Base64 de settings al bucket Storage 'portada'" : "Migrar imágenes Base64 de settings al bucket Storage 'portada'"}
-                >
-                  <UploadCloud size={15} /> {language === 'ca' ? "Migrar imatges a Storage" : "Migrar imágenes a Storage"}
-                </button>
+                {!isStaff && (
+                  <button 
+                    type="button"
+                    onClick={() => setShowMediaMigrationModal(true)}
+                    className="bg-fuchsia-600 hover:bg-fuchsia-700 text-white font-bold text-xs px-4 py-3 rounded-2xl transition-all shadow flex items-center gap-1.5 cursor-pointer"
+                    id="btn-migrate-media"
+                    title={language === 'ca' ? "Migrar imatges en Base64 de settings al bucket Storage 'portada'" : "Migrar imágenes Base64 de settings al bucket Storage 'portada'"}
+                  >
+                    <UploadCloud size={15} /> {language === 'ca' ? "Migrar imatges a Storage" : "Migrar imágenes a Storage"}
+                  </button>
+                )}
 
-                {selectedIds.length > 0 && (
+                {!isStaff && selectedIds.length > 0 && (
                   <button 
                     type="button"
                     onClick={() => setShowBulkDeleteConfirmModal(true)}
@@ -1727,17 +1810,19 @@ export default function AdminDashboard({
                   </button>
                 )}
 
-                <button 
-                  type="button"
-                  onClick={() => {
-                    setClearConfirmText('');
-                    setShowClearConfirmModal(true);
-                  }}
-                  className="bg-red-600 hover:bg-red-700 text-white font-bold text-xs px-4 py-3 rounded-2xl transition-all shadow flex items-center gap-1.5 cursor-pointer"
-                  id="btn-clear-all"
-                >
-                  <Trash2 size={15} /> {language === 'ca' ? "Buidar Base de Dades" : "Vaciar Base de Datos"}
-                </button>
+                {!isStaff && (
+                  <button 
+                    type="button"
+                    onClick={() => {
+                      setClearConfirmText('');
+                      setShowClearConfirmModal(true);
+                    }}
+                    className="bg-red-600 hover:bg-red-700 text-white font-bold text-xs px-4 py-3 rounded-2xl transition-all shadow flex items-center gap-1.5 cursor-pointer"
+                    id="btn-clear-all"
+                  >
+                    <Trash2 size={15} /> {language === 'ca' ? "Buidar Base de Dades" : "Vaciar Base de Datos"}
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1951,11 +2036,13 @@ export default function AdminDashboard({
                           </span>
                         </div>
                       </div>
-                      <span className="text-[11px] text-amber-700 font-mono">
-                        {language === 'ca' 
-                          ? "Pots enviar-los directament des de la columna \"Correu Enviat\" o des de la fitxa."
-                          : "Puedes enviarlos directamente desde la columna \"Correo Enviado\" o desde la ficha."}
-                      </span>
+                      {!isStaff && (
+                        <span className="text-[11px] text-amber-700 font-mono">
+                          {language === 'ca' 
+                            ? "Pots enviar-los directament des de la columna \"Correu Enviat\" o des de la fitxa."
+                            : "Puedes enviarlos directamente desde la columna \"Correo Enviado\" o desde la ficha."}
+                        </span>
+                      )}
                     </div>
                   );
                 })()}
@@ -1963,15 +2050,17 @@ export default function AdminDashboard({
                 <table className="w-full text-left border-collapse table-auto">
                 <thead>
                   <tr className="bg-zinc-100 text-[10px] font-bold text-zinc-500 uppercase tracking-widest border-b border-zinc-200">
-                    <th className="px-2 py-4 text-center w-10">
-                      <input 
-                        type="checkbox"
-                        checked={isAllVisibleSelected}
-                        onChange={toggleSelectAll}
-                        className="rounded border-zinc-300 text-[#ff0090] focus:ring-[#ff0090] cursor-pointer h-4 w-4"
-                        id="checkbox-select-all"
-                      />
-                    </th>
+                    {!isStaff && (
+                      <th className="px-2 py-4 text-center w-10">
+                        <input 
+                          type="checkbox"
+                          checked={isAllVisibleSelected}
+                          onChange={toggleSelectAll}
+                          className="rounded border-zinc-300 text-[#ff0090] focus:ring-[#ff0090] cursor-pointer h-4 w-4"
+                          id="checkbox-select-all"
+                        />
+                      </th>
+                    )}
                     <th className="px-2 md:px-3 py-4 whitespace-nowrap">{language === 'ca' ? "CODI / DATA" : "CÓDIGO / FECHA"}</th>
                     <th className="px-2 md:px-3 py-4 whitespace-nowrap">{language === 'ca' ? "PRIMER COMPARSER" : "PRIMER COMPARSER"}</th>
                     <th className="px-2 md:px-3 py-4 whitespace-nowrap">{language === 'ca' ? "SEGON COMPARSER" : "SEGUNDO COMPARSER"}</th>
@@ -1990,24 +2079,26 @@ export default function AdminDashboard({
                       key={item.id}
                       onClick={() => onSelectInscripcio(item.id)}
                       className={`hover:bg-fuchsia-50/20 cursor-pointer transition-colors group align-middle ${
-                        selectedIds.includes(item.id) ? 'bg-fuchsia-50/30' : ''
+                        !isStaff && selectedIds.includes(item.id) ? 'bg-fuchsia-50/30' : ''
                       }`}
                       id={`row-registration-${item.id}`}
                     >
-                      <td className="px-2 py-3 text-center" onClick={(e) => e.stopPropagation()}>
-                        <input 
-                          type="checkbox"
-                          checked={selectedIds.includes(item.id)}
-                          onChange={(e) => {
-                            const checked = e.target.checked;
-                            setSelectedIds(prev => 
-                              checked ? [...prev, item.id] : prev.filter(x => x !== item.id)
-                            );
-                          }}
-                          className="rounded border-zinc-300 text-[#ff0090] focus:ring-[#ff0090] cursor-pointer h-4 w-4"
-                          id={`checkbox-select-${item.id}`}
-                        />
-                      </td>
+                      {!isStaff && (
+                        <td className="px-2 py-3 text-center" onClick={(e) => e.stopPropagation()}>
+                          <input 
+                            type="checkbox"
+                            checked={selectedIds.includes(item.id)}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setSelectedIds(prev => 
+                                checked ? [...prev, item.id] : prev.filter(x => x !== item.id)
+                              );
+                            }}
+                            className="rounded border-zinc-300 text-[#ff0090] focus:ring-[#ff0090] cursor-pointer h-4 w-4"
+                            id={`checkbox-select-${item.id}`}
+                          />
+                        </td>
+                      )}
                       {/* tracking code and creation date */}
                       <td className="px-2 md:px-3 py-3 whitespace-nowrap">
                         <div className="flex items-center gap-1.5 flex-wrap mb-0.5">
@@ -2213,14 +2304,16 @@ export default function AdminDashboard({
                                 <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-red-100 text-red-800 border border-red-300" title={mailErr || (language === 'ca' ? "S'ha produït un error a l'SMTP" : "Se produjo un error en el SMTP")}>
                                   <AlertCircle size={10} /> {language === 'ca' ? "Fallat" : "Fallido"}
                                 </span>
-                                <button
-                                  type="button"
-                                  onClick={() => handleResendEmail(item)}
-                                  className="px-2 py-0.5 text-[9px] font-bold bg-red-600 hover:bg-red-700 text-white rounded-md cursor-pointer flex items-center gap-1 transition-all shadow-xs"
-                                  title={mailErr || (language === 'ca' ? "Reintentar enviament" : "Reintentar envío")}
-                                >
-                                  <RefreshCw size={8} /> {language === 'ca' ? "Reintentar" : "Reintentar"}
-                                </button>
+                                {!isStaff && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleResendEmail(item)}
+                                    className="px-2 py-0.5 text-[9px] font-bold bg-red-600 hover:bg-red-700 text-white rounded-md cursor-pointer flex items-center gap-1 transition-all shadow-xs"
+                                    title={mailErr || (language === 'ca' ? "Reintentar enviament" : "Reintentar envío")}
+                                  >
+                                    <RefreshCw size={8} /> {language === 'ca' ? "Reintentar" : "Reintentar"}
+                                  </button>
+                                )}
                                 {mailErr && (
                                   <span className="text-[8px] text-red-500 font-mono max-w-[120px] truncate block" title={mailErr}>
                                     {mailErr}
@@ -2236,14 +2329,16 @@ export default function AdminDashboard({
                                 <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300 animate-pulse" title={!hasCode ? (language === 'ca' ? "Pendent de codi de seguiment" : "Pendiente de código de seguimiento") : (language === 'ca' ? "Correu pendent d'enviar" : "Correo pendiente de enviar")}>
                                   <Clock size={10} /> {language === 'ca' ? "Pendent" : "Pendiente"}
                                 </span>
-                                <button
-                                  type="button"
-                                  onClick={() => handleResendEmail(item)}
-                                  className="px-2 py-0.5 text-[9px] font-bold bg-amber-500 hover:bg-amber-600 text-white rounded-md cursor-pointer flex items-center gap-1 transition-all shadow-xs hover:scale-105"
-                                  title={language === 'ca' ? "Enviar correu de confirmació ara" : "Enviar correo de confirmación ahora"}
-                                >
-                                  <Send size={8} /> {language === 'ca' ? "Enviar correu" : "Enviar correo"}
-                                </button>
+                                {!isStaff && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleResendEmail(item)}
+                                    className="px-2 py-0.5 text-[9px] font-bold bg-amber-500 hover:bg-amber-600 text-white rounded-md cursor-pointer flex items-center gap-1 transition-all shadow-xs hover:scale-105"
+                                    title={language === 'ca' ? "Enviar correu de confirmació ara" : "Enviar correo de confirmación ahora"}
+                                  >
+                                    <Send size={8} /> {language === 'ca' ? "Enviar correu" : "Enviar correo"}
+                                  </button>
+                                )}
                                 {!hasCode && (
                                   <span className="text-[8px] text-amber-600 font-mono font-bold">
                                     ⚠️ {language === 'ca' ? "Sense codi" : "Sin código"}
@@ -2260,14 +2355,16 @@ export default function AdminDashboard({
                                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-green-100 text-green-800 border border-green-200">
                                   <CheckCircle size={10} /> {language === 'ca' ? "Enviat" : "Enviado"}
                                 </span>
-                                <button
-                                  type="button"
-                                  onClick={() => handleResendEmail(item)}
-                                  className="p-1 hover:bg-zinc-100 rounded-md text-zinc-400 hover:text-zinc-900 cursor-pointer transition-all"
-                                  title={language === 'ca' ? "Reenviar correu" : "Reenviar correo"}
-                                >
-                                  <RefreshCw size={10} />
-                                </button>
+                                {!isStaff && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleResendEmail(item)}
+                                    className="p-1 hover:bg-zinc-100 rounded-md text-zinc-400 hover:text-zinc-900 cursor-pointer transition-all"
+                                    title={language === 'ca' ? "Reenviar correu" : "Reenviar correo"}
+                                  >
+                                    <RefreshCw size={10} />
+                                  </button>
+                                )}
                               </div>
                               {mailDate && (
                                 <span className="text-[8px] text-zinc-400 font-mono">
@@ -2289,7 +2386,7 @@ export default function AdminDashboard({
                           >
                             Obrir <ChevronRight size={12} />
                           </button>
-                          {onDeleteInscripcio && (
+                          {!isStaff && onDeleteInscripcio && (
                             <button
                               onClick={() => {
                                 if (inscriptionDeleteConfirmId === item.id) {
@@ -2326,7 +2423,7 @@ export default function AdminDashboard({
         </div>
       )}
 
-      {activePanelTab === 'smtp' && (
+      {!isStaff && activePanelTab === 'smtp' && (
         <div className="bg-white rounded-3xl border border-zinc-200 shadow-md p-6 sm:p-8 space-y-6 animate-fade-in" id="panel-view-smtp">
           <div className="flex items-start gap-4 pb-4 border-b border-zinc-100">
             <div className="p-3 bg-fuchsia-50 text-[#ff0090] rounded-2xl">
@@ -2485,7 +2582,7 @@ export default function AdminDashboard({
         </div>
       )}
 
-      {activePanelTab === 'xarxes' && (
+      {!isStaff && activePanelTab === 'xarxes' && (
         <div className="bg-white rounded-3xl border border-zinc-200 shadow-md p-6 sm:p-8 space-y-8 animate-fade-in" id="panel-view-xarxes">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-zinc-100">
             <div className="flex items-start gap-4">
@@ -2726,7 +2823,7 @@ export default function AdminDashboard({
         </div>
       )}
 
-      {activePanelTab === 'personalitzacio' && (
+      {!isStaff && activePanelTab === 'personalitzacio' && (
         <AdminPersonalitzacio onAddLog={onAddLog} />
       )}
 
@@ -2744,34 +2841,36 @@ export default function AdminDashboard({
               </p>
             </div>
             
-            <button
-              type="button"
-              onClick={() => {
-                if (config.googleSheetSyncUrl) {
-                  import('../googleSync').then(({ syncToGoogleSheet }) => {
-                    syncToGoogleSheet(inscripcions, config.googleSheetSyncUrl, config.googleSheetSyncActive || true, config).then((ok) => {
-                      if (ok) {
-                        alert(language === 'ca' ? "S'ha forçat la sincronia amb èxit!" : "¡Sincronización forzada con éxito!");
-                      } else {
-                        alert(language === 'ca' ? "No s'ha pogut forçar la sincronia." : "No se pudo forzar la sincronización.");
-                      }
+            {!isStaff && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (config.googleSheetSyncUrl) {
+                    import('../googleSync').then(({ syncToGoogleSheet }) => {
+                      syncToGoogleSheet(inscripcions, config.googleSheetSyncUrl, config.googleSheetSyncActive || true, config).then((ok) => {
+                        if (ok) {
+                          alert(language === 'ca' ? "S'ha forçat la sincronia amb èxit!" : "¡Sincronización forzada con éxito!");
+                        } else {
+                          alert(language === 'ca' ? "No s'ha pogut forçar la sincronia." : "No se pudo forzar la sincronización.");
+                        }
+                      }).catch(err => {
+                        console.error("Error running forced syncToGoogleSheet:", err);
+                        alert(language === 'ca' ? "S'ha produït un error durant la sincronia." : "Se produjo un error durante la sincronización.");
+                      });
                     }).catch(err => {
-                      console.error("Error running forced syncToGoogleSheet:", err);
-                      alert(language === 'ca' ? "S'ha produït un error durant la sincronia." : "Se produjo un error durante la sincronización.");
+                      console.error("Error dynamic importing googleSync for manual button:", err);
+                      alert(language === 'ca' ? "No s'ha pogut carregar el mòdul de sincronització." : "No se pudo cargar el módulo de sincronización.");
                     });
-                  }).catch(err => {
-                    console.error("Error dynamic importing googleSync for manual button:", err);
-                    alert(language === 'ca' ? "No s'ha pogut carregar el mòdul de sincronització." : "No se pudo cargar el módulo de sincronización.");
-                  });
-                } else {
-                  alert(language === 'ca' ? "Activeu primer la Sincronització de Full de Google al menú Preus i Camps." : "Active primero la Sincronización de Hoja de Google en el menú Precios y Campos.");
-                }
-              }}
-              className="bg-zinc-900 hover:bg-black text-white px-4 py-2.5 rounded-xl font-bold text-xs transition flex items-center gap-2 cursor-pointer self-stretch md:self-auto justify-center"
-            >
-              <RefreshCw size={13} />
-              {language === 'ca' ? "Forçar Sincro Google Sheets" : "Forzar Sincro Google Sheets"}
-            </button>
+                  } else {
+                    alert(language === 'ca' ? "Activeu primer la Sincronització de Full de Google al menú Preus i Camps." : "Active primero la Sincronización de Hoja de Google en el menú Precios y Campos.");
+                  }
+                }}
+                className="bg-zinc-900 hover:bg-black text-white px-4 py-2.5 rounded-xl font-bold text-xs transition flex items-center gap-2 cursor-pointer self-stretch md:self-auto justify-center"
+              >
+                <RefreshCw size={13} />
+                {language === 'ca' ? "Forçar Sincro Google Sheets" : "Forzar Sincro Google Sheets"}
+              </button>
+            )}
           </div>
 
           <div className="p-6 space-y-6">
@@ -2931,7 +3030,7 @@ export default function AdminDashboard({
         activeYear={activeYear}
       />
 
-      {showClearConfirmModal && (
+      {!isStaff && showClearConfirmModal && (
         <div className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4">
           <div className="bg-white rounded-3xl border border-zinc-200 shadow-2xl max-w-sm w-full overflow-hidden p-6 space-y-4 animate-in fade-in zoom-in-95 duration-150">
             <div className="flex items-center gap-3 text-red-600">
@@ -2985,7 +3084,7 @@ export default function AdminDashboard({
         </div>
       )}
 
-      {showBulkDeleteConfirmModal && (
+      {!isStaff && showBulkDeleteConfirmModal && (
         <div className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4">
           <div className="bg-white rounded-3xl border border-zinc-200 shadow-2xl max-w-sm w-full overflow-hidden p-6 space-y-4 animate-in fade-in zoom-in-95 duration-150">
             <div className="flex items-center gap-3 text-red-600">
@@ -3039,7 +3138,7 @@ export default function AdminDashboard({
       )}
 
       {/* 2. Modal: Gestió Oficial de Staff i Administradors (Supabase Auth + profiles) */}
-      {showStaffModal && (
+      {!isStaff && showStaffModal && (
         <div className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4 overflow-y-auto">
           <AdminStaffManagement
             onClose={() => setShowStaffModal(false)}
@@ -3066,25 +3165,29 @@ export default function AdminDashboard({
       />
 
       {/* 4. Modal: Migració de DNI antics (Base64 a Supabase Storage) */}
-      <AdminDniMigrationModal
-        isOpen={showDniMigrationModal}
-        onClose={() => setShowDniMigrationModal(false)}
-        onMigrationComplete={() => {
-          if (onRefreshInscripcions) {
-            handleRefresh();
-          }
-        }}
-      />
+      {!isStaff && (
+        <AdminDniMigrationModal
+          isOpen={showDniMigrationModal}
+          onClose={() => setShowDniMigrationModal(false)}
+          onMigrationComplete={() => {
+            if (onRefreshInscripcions) {
+              handleRefresh();
+            }
+          }}
+        />
+      )}
 
       {/* 5. Modal: Migració d'imatges Base64 de settings al bucket Storage 'portada' */}
-      <AdminMediaMigrationModal
-        isOpen={showMediaMigrationModal}
-        onClose={() => setShowMediaMigrationModal(false)}
-        onMigrationComplete={() => {
-          window.dispatchEvent(new Event('portadaConfigChanged'));
-          window.dispatchEvent(new Event('hoursConfigChanged'));
-        }}
-      />
+      {!isStaff && (
+        <AdminMediaMigrationModal
+          isOpen={showMediaMigrationModal}
+          onClose={() => setShowMediaMigrationModal(false)}
+          onMigrationComplete={() => {
+            window.dispatchEvent(new Event('portadaConfigChanged'));
+            window.dispatchEvent(new Event('hoursConfigChanged'));
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -41,6 +41,7 @@ import { uploadImageToPortadaBucket } from '../utils/storageMedia';
 
 interface AdminConfigProps {
   config: SistemaConfig;
+  userRole?: 'admin' | 'staff' | null;
   onBack: () => void;
   onSave: (updatedConfig: SistemaConfig) => void;
   onResetConfig?: () => void;
@@ -48,9 +49,15 @@ interface AdminConfigProps {
   onSaveNoticies?: (updatedNoticies: NoticiaXarxes[]) => void;
 }
 
-export default function AdminConfig({ config, onBack, onSave, onResetConfig, noticies, onSaveNoticies }: AdminConfigProps) {
+export default function AdminConfig({ config, userRole, onBack, onSave, onResetConfig, noticies, onSaveNoticies }: AdminConfigProps) {
   const { language, t } = useLanguage();
   const activeYear = useActiveYear();
+
+  useEffect(() => {
+    if (userRole === 'staff') {
+      onBack();
+    }
+  }, [userRole, onBack]);
   // Config parameters state
   const [showResetModal, setShowResetModal] = useState(false);
   const [preuAdult, setPreuAdult] = useState(config.preuAdult);

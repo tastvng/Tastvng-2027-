@@ -1,4 +1,4 @@
-import { verifySupabaseAdminToken } from "./_supabase-auth.js";
+import { verifySupabaseAdminToken, getSupabaseUserRole } from "./_supabase-auth.js";
 import { sendConfirmationEmail } from "./_send-confirmation.js";
 import { createClient } from "@supabase/supabase-js";
 import crypto from "crypto";
@@ -350,6 +350,26 @@ async function verifyAdmin(req: any): Promise<boolean> {
     console.error("[api/inscriptions] Error verifying admin token:", err);
     return false;
   }
+}
+
+async function getCallerAuth(req: any): Promise<{ role: 'admin' | 'staff' | null; userId?: string; email?: string }> {
+  const authHeader = req?.headers?.authorization || req?.headers?.Authorization;
+  if (!authHeader || typeof authHeader !== "string" || !authHeader.startsWith("Bearer ")) {
+    return { role: null };
+  }
+  const token = authHeader.substring(7).trim();
+  if (!token) return { role: null };
+  try {
+    return await getSupabaseUserRole(token);
+  } catch (err) {
+    console.error("[api/inscriptions] Error resolving caller role:", err);
+    return { role: null };
+  }
+}
+
+async function verifyStaffOrAdmin(req: any): Promise<boolean> {
+  const auth = await getCallerAuth(req);
+  return auth.role === 'admin' || auth.role === 'staff';
 }
 
 export default async function inscriptionsHandler(req: any, res: any) {
@@ -992,15 +1012,15 @@ export default async function inscriptionsHandler(req: any, res: any) {
     if (action === 'get' || action === 'get-by-id') {
       const targetId = String(query.id || body.id || '').trim();
       const targetCodi = String(query.codi || body.codi || '').trim();
-      const isAdminCaller = await verifyAdmin(req);
+      const isStaffOrAdminCaller = await verifyStaffOrAdmin(req);
 
-      // If queried by code without admin auth, return ONLY non-personal fields for public confirmation
-      const isPublicCodeQuery = !isAdminCaller && Boolean(targetCodi);
+      // If queried by code without staff/admin auth, return ONLY non-personal fields for public confirmation
+      const isPublicCodeQuery = !isStaffOrAdminCaller && Boolean(targetCodi);
 
-      if (!isAdminCaller && !isPublicCodeQuery) {
+      if (!isStaffOrAdminCaller && !isPublicCodeQuery) {
         return res.status(401).json({
           ok: false,
-          error: "No autoritzat: Es requereix token d'administrador vàlid.",
+          error: "No autoritzat: Es requereix token d'administrador o staff vàlid.",
           code: "UNAUTHORIZED"
         });
       }
@@ -1045,10 +1065,10 @@ export default async function inscriptionsHandler(req: any, res: any) {
     // ROUTE 1: LIST INSCRIPTIONS FOR SECRETARÍA (action=list or GET with no specific action)
     // ==========================================
     if (action === 'list' || (!action && req.method === 'GET')) {
-      if (!await verifyAdmin(req)) {
+      if (!await verifyStaffOrAdmin(req)) {
         return res.status(401).json({
           ok: false,
-          error: "No autoritzat: Es requereix token d'administrador vàlid.",
+          error: "No autoritzat: Es requereix token d'administrador o staff vàlid.",
           code: "UNAUTHORIZED"
         });
       }
@@ -1260,10 +1280,10 @@ export default async function inscriptionsHandler(req: any, res: any) {
     // ROUTE: GENERATE SIGNED DNI URL (action=signed-dni-url or action=get-dni-url)
     // ==========================================
     if (action === 'signed-dni-url' || action === 'get-dni-url') {
-      if (!await verifyAdmin(req)) {
+      if (!await verifyStaffOrAdmin(req)) {
         return res.status(401).json({
           ok: false,
-          error: "No autoritzat: Es requereix token d'administrador vàlid.",
+          error: "No autoritzat: Es requereix token d'administrador o staff vàlid.",
           code: "UNAUTHORIZED"
         });
       }
@@ -1445,10 +1465,11 @@ export default async function inscriptionsHandler(req: any, res: any) {
     // ROUTE 4: Update Inscription (action=update)
     // ==========================================
     if (action === 'update' || req.method === 'PATCH' || req.method === 'PUT') {
-      if (!await verifyAdmin(req)) {
+      const callerAuth = await getCallerAuth(req);
+      if (callerAuth.role !== 'admin' && callerAuth.role !== 'staff') {
         return res.status(401).json({
           ok: false,
-          error: "No autoritzat: Es requereix token d'administrador vàlid.",
+          error: "No autoritzat: Es requereix token d'administrador o staff vàlid.",
           code: "UNAUTHORIZED"
         });
       }
@@ -1526,12 +1547,41 @@ export default async function inscriptionsHandler(req: any, res: any) {
         }
       }
 
-      // Read previous row for history audit and merging
+      // Read previous row for history audit, staff restrictions, and merging
       const { data: previousRow } = await serverSupabase
         .from('inscripciones')
         .select(LIGHT_COLUMNS)
         .eq('id', id)
         .maybeSingle();
+
+      // Staff cannot remove existing payments (new pagaments array has fewer entries than saved in DB)
+      if (callerAuth.role === 'staff' && cleanUpdates.pagaments !== undefined) {
+        const parsePaymentsList = (raw: any): any[] => {
+          if (Array.isArray(raw)) return raw;
+          if (typeof raw === 'string') {
+            try {
+              const parsed = JSON.parse(raw);
+              return Array.isArray(parsed) ? parsed : [];
+            } catch {
+              return [];
+            }
+          }
+          return [];
+        };
+        const prevPagaments = parsePaymentsList(previousRow?.pagaments);
+        const nextPagaments = Array.isArray(cleanUpdates.pagaments) ? cleanUpdates.pagaments : [];
+        if (nextPagaments.length < prevPagaments.length) {
+          const lang = String(body.language || query.language || 'ca').toLowerCase();
+          return res.status(403).json({
+            ok: false,
+            step: "authorization",
+            error: lang === 'es'
+              ? "Solo un administrador puede eliminar pagos."
+              : "Només un administrador pot eliminar pagaments.",
+            code: "STAFF_CANNOT_DELETE_PAYMENTS"
+          });
+        }
+      }
 
       // Always merge respostesCuestionari with existing DB row - NEVER replace (Point 2)
       if (cleanUpdates.respostesCuestionari && typeof cleanUpdates.respostesCuestionari === 'object') {
@@ -1584,10 +1634,7 @@ export default async function inscriptionsHandler(req: any, res: any) {
       // Record manual edit history if fields changed
       if (previousRow) {
         try {
-          const authHeader = req?.headers?.authorization || req?.headers?.Authorization;
-          const token = typeof authHeader === 'string' && authHeader.startsWith('Bearer ') ? authHeader.substring(7).trim() : '';
-          const adminInfo = token ? await verifySupabaseAdminToken(token) : { valid: false };
-          const modifiedBy = adminInfo.email || adminInfo.userId || 'admin';
+          const modifiedBy = callerAuth.email || callerAuth.userId || callerAuth.role || 'staff';
           const historyRows: any[] = [];
 
           for (const [key, val] of Object.entries(finalDbUpdates)) {

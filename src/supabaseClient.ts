@@ -1398,19 +1398,17 @@ export async function clearAllSupabaseInscripciones(): Promise<boolean> {
 }
 
 /**
- * Checks if the current authenticated user has the 'admin' role in public.profiles.
- * Authenticated alone does NOT mean admin.
+ * Reads the current authenticated user's authoritative role from public.profiles.
+ * Returns 'admin', 'staff', or null.
  */
-export async function checkCurrentUserIsAdmin(userId?: string): Promise<boolean> {
-  if (!supabase) return false;
+export async function getCurrentUserRole(userId?: string): Promise<'admin' | 'staff' | null> {
+  if (!supabase) return null;
   try {
     let targetId = userId;
-    let targetEmail = '';
     if (!targetId) {
       const { data: { user } } = await supabase.auth.getUser();
-      if (!user) return false;
+      if (!user) return null;
       targetId = user.id;
-      targetEmail = user.email || '';
     }
 
     const { data: profile, error } = await supabase
@@ -1419,15 +1417,25 @@ export async function checkCurrentUserIsAdmin(userId?: string): Promise<boolean>
       .eq('id', targetId)
       .maybeSingle();
 
-    if (!error && profile && profile.role === 'admin') {
-      return true;
+    if (!error && profile) {
+      if (profile.role === 'admin') return 'admin';
+      if (profile.role === 'staff') return 'staff';
     }
 
-    return false;
+    return null;
   } catch (err) {
-    console.warn("Failed checking admin profile role:", err);
-    return false;
+    console.warn("Failed checking user profile role:", err);
+    return null;
   }
+}
+
+/**
+ * Checks if the current authenticated user has the 'admin' role in public.profiles.
+ * Authenticated alone does NOT mean admin.
+ */
+export async function checkCurrentUserIsAdmin(userId?: string): Promise<boolean> {
+  const role = await getCurrentUserRole(userId);
+  return role === 'admin';
 }
 
 // In-memory cache of signed DNI URLs (valid for 50 minutes, inside the 60-minute signature TTL)
