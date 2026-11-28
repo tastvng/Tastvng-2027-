@@ -205,6 +205,9 @@ export default function App() {
   const [openPairingModalOnScanner, setOpenPairingModalOnScanner] = useState(false);
   const [activeScannedRecord, setActiveScannedRecord] = useState<Inscripcio | null>(null);
   const [previousAdminView, setPreviousAdminView] = useState<string>('admin-dashboard');
+  const [scannerBackgroundActive, setScannerBackgroundActive] = useState(false);
+  const [scannerConnectedCount, setScannerConnectedCount] = useState(0);
+  const [pendingScans, setPendingScans] = useState<Inscripcio[]>([]);
 
   // React to URL changes (e.g. navigation or direct link clicks)
   useEffect(() => {
@@ -1299,6 +1302,9 @@ export default function App() {
     }
     setIsAdminLoggedIn(false);
     setUserRole(null);
+    setScannerBackgroundActive(false);
+    setScannerConnectedCount(0);
+    setPendingScans([]);
     setInscripcions([]);
     setView(portadaConfig.activa ? 'portada' : 'public');
     addLog("Sessió de secretaria tancada de manera segura.");
@@ -1592,7 +1598,18 @@ export default function App() {
                   userRole={userRole}
                   isLoadingInscripcions={isLoadingInscripcions}
                   inscripcionsError={inscripcionsError}
+                  scannerConnected={scannerConnectedCount > 0}
+                  pendingScansCount={pendingScans.length}
+                  onOpenScannerPanel={() => {
+                    setOpenPairingModalOnScanner(false);
+                    setPreviousAdminView('admin-dashboard');
+                    setView('admin-scanner');
+                  }}
+                  onDisconnectScanner={() => {
+                    window.dispatchEvent(new Event('tast:disconnect-all-scanners'));
+                  }}
                   onSelectInscripcio={(id) => {
+                    setActiveScannedRecord(null);
                     setEditId(id);
                     setPreviousAdminView('admin-dashboard');
                     setView('admin-ficha');
@@ -1622,13 +1639,24 @@ export default function App() {
             {/* 5. Detail Auditor sheet views */}
             {view === 'admin-ficha' && editId && (
               <AdminFicha 
+                key={editId}
                 registration={activeScannedRecord && activeScannedRecord.id === editId ? activeScannedRecord : (inscripcions.find(i => i.id === editId) || activeScannedRecord!)}
                 allInscripcions={inscripcions}
                 config={config}
                 userRole={userRole}
                 onBack={() => {
-                  setEditId(null);
-                  setView(previousAdminView || 'admin-dashboard');
+                  if (pendingScans.length > 0) {
+                    const [nextRecord, ...remaining] = pendingScans;
+                    setPendingScans(remaining);
+                    setActiveScannedRecord(nextRecord);
+                    setEditId(nextRecord.id);
+                    setPreviousAdminView('admin-dashboard');
+                    setView('admin-ficha');
+                  } else {
+                    setEditId(null);
+                    setActiveScannedRecord(null);
+                    setView(previousAdminView || 'admin-dashboard');
+                  }
                 }}
                 onSave={updateRegistration}
                 onRefresh={handleRefreshInscripcions}
@@ -1648,29 +1676,6 @@ export default function App() {
               />
             )}
 
-            {/* 7. QR Scanner (Device webcam or waiting queue) */}
-            {view === 'admin-scanner' && (
-              <AdminScanner 
-                inscripcions={inscripcions}
-                config={config}
-                initialOpenPairing={openPairingModalOnScanner}
-                onSelectInscripcio={(id, record) => {
-                  if (record) {
-                    setActiveScannedRecord(record);
-                  }
-                  setEditId(id);
-                  setPreviousAdminView('admin-scanner');
-                  setView('admin-ficha');
-                }}
-                onBack={() => {
-                  setOpenPairingModalOnScanner(false);
-                  setView('admin-dashboard');
-                }}
-                onAddLog={addLog}
-                onSaveInscripcio={updateRegistration}
-              />
-            )}
-
             {/* 8. Portable Mobile Remote QR Scanner */}
             {view === 'mobile-scanner' && mobileScannerSyncKey && (
               <MobileRemoteScanner 
@@ -1687,6 +1692,64 @@ export default function App() {
             )}
           </motion.div>
         </AnimatePresence>
+
+        {/* 7. Persistent QR Scanner (kept mounted outside AnimatePresence so Realtime stays alive across dashboard/ficha) */}
+        {isAdminLoggedIn && (view === 'admin-scanner' || (scannerBackgroundActive && (view === 'admin-dashboard' || view === 'admin-ficha'))) && (
+          <div style={view !== 'admin-scanner' ? { display: 'none' } : undefined} className="w-full">
+            <AdminScanner 
+              inscripcions={inscripcions}
+              config={config}
+              userRole={userRole}
+              initialOpenPairing={openPairingModalOnScanner}
+              hidden={view !== 'admin-scanner'}
+              onMobileConnected={() => {
+                setScannerBackgroundActive(true);
+                setOpenPairingModalOnScanner(false);
+                setView('admin-dashboard');
+              }}
+              onConnectionCountChange={(n) => {
+                setScannerConnectedCount(n);
+                if (n === 0) {
+                  setScannerBackgroundActive(false);
+                }
+              }}
+              onScanError={(message) => {
+                showToast(message, 'error', 4000);
+              }}
+              onSelectInscripcio={(id, record) => {
+                const resolvedRecord = record || inscripcions.find(i => i.id === id) || null;
+                if (viewRef.current === 'admin-ficha') {
+                  if (resolvedRecord) {
+                    setPendingScans(prev => {
+                      if (prev.some(item => item.id === resolvedRecord.id)) {
+                        return prev;
+                      }
+                      return [...prev, resolvedRecord];
+                    });
+                    const codi = resolvedRecord.codiSeguiment || id;
+                    const msg = language === 'ca'
+                      ? `Nou escaneig en espera: ${codi} — ${resolvedRecord.c1Nom} & ${resolvedRecord.c2Nom}`
+                      : `Nuevo escaneo en espera: ${codi} — ${resolvedRecord.c1Nom} & ${resolvedRecord.c2Nom}`;
+                    showToast(msg, 'info', 4500);
+                  }
+                  return;
+                }
+                if (resolvedRecord) {
+                  setActiveScannedRecord(resolvedRecord);
+                }
+                setEditId(id);
+                setPreviousAdminView('admin-dashboard');
+                setView('admin-ficha');
+              }}
+              onBack={() => {
+                setOpenPairingModalOnScanner(false);
+                setView('admin-dashboard');
+              }}
+              onAddLog={addLog}
+              onSaveInscripcio={updateRegistration}
+            />
+          </div>
+        )}
       </main>
 
       {/* Footer information bar */}

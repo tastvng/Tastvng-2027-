@@ -56,11 +56,16 @@ import { getPaymentSummary, formatEuro } from '../utils/paymentCalculations';
 interface AdminScannerProps {
   inscripcions: Inscripcio[];
   config?: SistemaConfig;
+  userRole?: 'admin' | 'staff' | null;
   initialOpenPairing?: boolean;
+  hidden?: boolean;
   onSelectInscripcio: (id: string, record?: Inscripcio) => void;
   onBack: () => void;
   onAddLog?: (txt: string) => void;
   onSaveInscripcio?: (updatedRecord: Inscripcio) => void;
+  onMobileConnected?: () => void;
+  onScanError?: (message: string) => void;
+  onConnectionCountChange?: (n: number) => void;
 }
 
 interface QueuedScanItem {
@@ -96,14 +101,45 @@ function createNewMobileSession(index: number): MobileScannerSession {
 export default function AdminScanner({ 
   inscripcions, 
   config,
+  userRole = null,
   initialOpenPairing = false,
+  hidden = false,
   onSelectInscripcio, 
   onBack, 
   onAddLog,
-  onSaveInscripcio 
+  onSaveInscripcio,
+  onMobileConnected,
+  onScanError,
+  onConnectionCountChange
 }: AdminScannerProps) {
   const { language } = useLanguage();
   const activeYear = useActiveYear();
+
+  // Always-fresh refs for callbacks and hidden mode (used inside long-lived Realtime & polling listeners)
+  const hiddenRef = useRef(hidden);
+  useEffect(() => {
+    hiddenRef.current = hidden;
+  }, [hidden]);
+
+  const onSelectInscripcioRef = useRef(onSelectInscripcio);
+  useEffect(() => {
+    onSelectInscripcioRef.current = onSelectInscripcio;
+  }, [onSelectInscripcio]);
+
+  const onMobileConnectedRef = useRef(onMobileConnected);
+  useEffect(() => {
+    onMobileConnectedRef.current = onMobileConnected;
+  }, [onMobileConnected]);
+
+  const onScanErrorRef = useRef(onScanError);
+  useEffect(() => {
+    onScanErrorRef.current = onScanError;
+  }, [onScanError]);
+
+  const onConnectionCountChangeRef = useRef(onConnectionCountChange);
+  useEffect(() => {
+    onConnectionCountChangeRef.current = onConnectionCountChange;
+  }, [onConnectionCountChange]);
 
   // 1. Multi-Mobile Sessions State (Map<string, MobileScannerSession> by sessionId)
   const [sessions, setSessions] = useState<Map<string, MobileScannerSession>>(() => {
@@ -144,6 +180,39 @@ export default function AdminScanner({
   const [showPairingModal, setShowPairingModal] = useState<boolean>(initialOpenPairing);
   const [pairingQrUrls, setPairingQrUrls] = useState<Record<string, string>>({});
   const [copiedLinkFor, setCopiedLinkFor] = useState<string | null>(null);
+
+  // Sync pairing modal if scanner is reopened in visible mode with initialOpenPairing=true
+  useEffect(() => {
+    if (!hidden && initialOpenPairing) {
+      setShowPairingModal(true);
+    }
+  }, [hidden, initialOpenPairing]);
+
+  // Detect transitions into 'connectat' (once per connection, not on every ping)
+  const prevSessionStatusesRef = useRef<Map<string, MobileConnectionStatus>>(
+    new Map(Array.from(sessions.entries()).map(([id, s]) => [id, s.status]))
+  );
+  useEffect(() => {
+    const prevMap = prevSessionStatusesRef.current;
+    let newlyConnected = false;
+    sessions.forEach((sess, sessionId) => {
+      const prevStatus = prevMap.get(sessionId);
+      if (sess.status === 'connectat' && prevStatus !== 'connectat') {
+        newlyConnected = true;
+      }
+    });
+
+    const nextPrevMap = new Map<string, MobileConnectionStatus>();
+    sessions.forEach((sess, sessionId) => {
+      nextPrevMap.set(sessionId, sess.status);
+    });
+    prevSessionStatusesRef.current = nextPrevMap;
+
+    if (newlyConnected) {
+      setShowPairingModal(false);
+      onMobileConnectedRef.current?.();
+    }
+  }, [sessions]);
 
   // 2. Scan Queue & Deduplication
   const processedScanIdsRef = useRef<Set<string>>(new Set());
@@ -310,12 +379,18 @@ export default function AdminScanner({
 
     if (!validatedCode) {
       playBeep(320, 0.25, 'sawtooth');
+      const invalidMsg = language === 'ca'
+        ? `Format invàlid rebut de ${mobileName}`
+        : `Formato inválido recibido de ${mobileName}`;
       setFeedback({
         type: 'error',
-        message: language === 'ca' ? `Format invàlid rebut de ${mobileName}` : `Formato inválido recibido de ${mobileName}`,
+        message: invalidMsg,
         code: rawCode,
         mobileName
       });
+      if (hiddenRef.current) {
+        onScanErrorRef.current?.(invalidMsg);
+      }
       return;
     }
 
@@ -378,30 +453,36 @@ export default function AdminScanner({
         mobileName
       });
 
-      // If a ficha is ALREADY open, enqueue this scan so the secretary doesn't lose current work!
-      setActiveFichaRecord(currentFicha => {
-        if (currentFicha) {
-          console.log('[SCANNER PC] Ficha is currently open; adding scan to queue:', validatedCode);
-          setScanQueue(prev => [
-            ...prev,
-            { scanId, code: validatedCode, mobileName, mobileId, timestamp: Date.now(), record }
-          ]);
-          return currentFicha;
-        } else {
-          // No ficha currently open: open directly!
-          setStandbyRecord(record);
-          return record;
-        }
-      });
+      if (hiddenRef.current) {
+        // Background mode: forward directly to App so AdminFicha opens from dashboard/queue
+        onSelectInscripcioRef.current(record.id, record);
+      } else {
+        // Visible scanner panel: keep existing internal ficha + queue behavior
+        setActiveFichaRecord(currentFicha => {
+          if (currentFicha) {
+            console.log('[SCANNER PC] Ficha is currently open; adding scan to queue:', validatedCode);
+            setScanQueue(prev => [
+              ...prev,
+              { scanId, code: validatedCode, mobileName, mobileId, timestamp: Date.now(), record }
+            ]);
+            return currentFicha;
+          } else {
+            // No ficha currently open: open directly!
+            setStandbyRecord(record);
+            return record;
+          }
+        });
+      }
 
     } else {
       // Not found in database
       playBeep(300, 0.3, 'square');
+      const notFoundMsg = language === 'ca'
+        ? `[${mobileName}] No s'ha trobat cap inscripció amb el codi: "${validatedCode}"`
+        : `[${mobileName}] No se ha encontrado ninguna inscripción con el código: "${validatedCode}"`;
       setFeedback({
         type: 'error',
-        message: language === 'ca'
-          ? `[${mobileName}] No s'ha trobat cap inscripció amb el codi: "${validatedCode}"`
-          : `[${mobileName}] No se ha encontrado ninguna inscripción con el código: "${validatedCode}"`,
+        message: notFoundMsg,
         code: validatedCode,
         mobileName
       });
@@ -416,8 +497,17 @@ export default function AdminScanner({
         },
         ...prev.slice(0, 19)
       ]);
+
+      if (hiddenRef.current) {
+        onScanErrorRef.current?.(notFoundMsg);
+      }
     }
   }, [findRegistration, language, onAddLog]);
+
+  const handleIncomingScanRef = useRef(handleIncomingScan);
+  useEffect(() => {
+    handleIncomingScanRef.current = handleIncomingScan;
+  }, [handleIncomingScan]);
 
   // 6. Handle Closing a Ficha
   // CRITICAL REQUIREMENT: Closing or saving a ficha MUST NOT disconnect any mobile!
@@ -510,7 +600,7 @@ export default function AdminScanner({
               }
 
               if (code) {
-                handleIncomingScan(code, mName, mId, scanId);
+                handleIncomingScanRef.current(code, mName, mId, scanId);
               }
             })
             .subscribe((status) => {
@@ -536,7 +626,7 @@ export default function AdminScanner({
         realtimeChannelsRef.current.delete(sId);
       }
     }
-  }, [sessions, handleIncomingScan]);
+  }, [sessions]);
 
   const hasActiveScannerSession = useMemo(() => {
     return Array.from(sessions.values()).some(
@@ -590,11 +680,11 @@ export default function AdminScanner({
                 const scanId = queued.scanId || `queued_${queued.code}_${queued.timestamp}`;
                 const mName = sess.mobileName;
                 const mId = queued.mobileId || sess.mobileId;
-                handleIncomingScan(queued.code, mName, mId, scanId);
+                handleIncomingScanRef.current(queued.code, mName, mId, scanId);
               }
             } else if (res.code) {
               const scanId = `api_scan_${Date.now()}_${res.code}`;
-              handleIncomingScan(res.code, sess.mobileName, sess.mobileId, scanId);
+              handleIncomingScanRef.current(res.code, sess.mobileName, sess.mobileId, scanId);
             }
           }
         } catch {
@@ -606,7 +696,7 @@ export default function AdminScanner({
     return () => {
       clearInterval(pollInterval);
     };
-  }, [hasActiveScannerSession, handleIncomingScan]);
+  }, [hasActiveScannerSession]);
 
   // Clean all channels ONLY when exiting the entire scanner panel to return to Dashboard!
   useEffect(() => {
@@ -636,18 +726,21 @@ export default function AdminScanner({
   };
 
   const handleDisconnectSingleMobile = async (sessionId: string) => {
-    const sess = sessions.get(sessionId);
+    const sess = sessionsRef.current.get(sessionId);
     if (!sess) return;
 
-    // Broadcast disconnect signal on this mobile's channel
+    // Broadcast disconnect signal on this mobile's channel before updating state/unmounting
     const channel = realtimeChannelsRef.current.get(sessionId);
     if (channel) {
       try {
-        channel.send({
-          type: 'broadcast',
-          event: 'disconnect_mobile',
-          payload: { sessionId, mobileId: sess.mobileId, timestamp: Date.now() }
-        }).catch(() => {});
+        await Promise.race([
+          channel.send({
+            type: 'broadcast',
+            event: 'disconnect_mobile',
+            payload: { sessionId, mobileId: sess.mobileId, timestamp: Date.now() }
+          }),
+          new Promise(resolve => setTimeout(resolve, 300))
+        ]);
       } catch (e) {}
     }
 
@@ -670,11 +763,24 @@ export default function AdminScanner({
   };
 
   const handleDisconnectAllMobiles = async () => {
-    const sessionIds = Array.from(sessions.keys()) as string[];
-    for (const sessionId of sessionIds) {
-      handleDisconnectSingleMobile(sessionId);
-    }
+    const sessionIds = Array.from(sessionsRef.current.keys()) as string[];
+    await Promise.all(sessionIds.map((sessionId) => handleDisconnectSingleMobile(sessionId)));
   };
+
+  const handleDisconnectAllMobilesRef = useRef(handleDisconnectAllMobiles);
+  useEffect(() => {
+    handleDisconnectAllMobilesRef.current = handleDisconnectAllMobiles;
+  });
+
+  useEffect(() => {
+    const onDisconnectAllEvent = () => {
+      handleDisconnectAllMobilesRef.current();
+    };
+    window.addEventListener('tast:disconnect-all-scanners', onDisconnectAllEvent);
+    return () => {
+      window.removeEventListener('tast:disconnect-all-scanners', onDisconnectAllEvent);
+    };
+  }, []);
 
   const handleRemoveMobile = (sessionId: string) => {
     if (sessions.size <= 1) return; // Keep at least one
@@ -785,6 +891,11 @@ export default function AdminScanner({
   const connectedCount = sessionsArray.filter((s: MobileScannerSession) => s.status === 'connectat').length;
   const currentPairingSession: MobileScannerSession = sessions.get(selectedMobileForPairing) || sessionsArray[0];
 
+  // Notify parent (App) whenever the number of connected mobiles changes
+  useEffect(() => {
+    onConnectionCountChangeRef.current?.(connectedCount);
+  }, [connectedCount]);
+
   // ================= RENDER IF FULL FICHA IS CURRENTLY ACTIVE =================
   // By rendering AdminFicha right here, AdminScanner NEVER unmounts, Realtime channels stay continuous,
   // and mobile cameras never pause or lose connection!
@@ -851,6 +962,7 @@ export default function AdminScanner({
         <AdminFicha 
           registration={activeFichaRecord}
           config={config}
+          userRole={userRole}
           onBack={handleCloseFicha}
           onSave={handleSaveFicha}
         />

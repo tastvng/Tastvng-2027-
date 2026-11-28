@@ -46,7 +46,8 @@ import {
   RefreshCw,
   UtensilsCrossed,
   UploadCloud,
-  Flag
+  Flag,
+  PowerOff
 } from 'lucide-react';
 import { Inscripcio, CategoriaParella, EstatPagament, EstatVerificacio, EstatInscripcio, MetodePagament, SistemaConfig, NoticiaXarxes } from '../types';
 import ExcelJS from 'exceljs';
@@ -84,6 +85,10 @@ interface AdminDashboardProps {
   onSaveNoticies?: (updatedNoticies: NoticiaXarxes[]) => void;
   onSaveInscripcio?: (updatedReg: Inscripcio) => void;
   onRefreshInscripcions?: () => Promise<any>;
+  scannerConnected?: boolean;
+  pendingScansCount?: number;
+  onOpenScannerPanel?: () => void;
+  onDisconnectScanner?: () => void;
 }
 
 export default function AdminDashboard({ 
@@ -104,7 +109,11 @@ export default function AdminDashboard({
   noticies = [],
   onSaveNoticies,
   onSaveInscripcio,
-  onRefreshInscripcions
+  onRefreshInscripcions,
+  scannerConnected = false,
+  pendingScansCount = 0,
+  onOpenScannerPanel,
+  onDisconnectScanner
 }: AdminDashboardProps) {
   const isStaff = userRole === 'staff';
   const { language, t } = useLanguage();
@@ -1700,6 +1709,51 @@ export default function AdminDashboard({
           {t('cierre_dia_tab')}
         </button>
       </div>
+
+      {/* Connected remote mobile scanner status bar */}
+      {scannerConnected && (
+        <div
+          className="bg-emerald-950/90 border border-emerald-500/40 rounded-2xl px-4 py-3 text-white shadow-md flex flex-wrap items-center justify-between gap-3"
+          id="dashboard-scanner-connected-bar"
+        >
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+            <span className="text-xs sm:text-sm font-bold text-emerald-100">
+              {language === 'ca'
+                ? '📱 Mòbil connectat — a punt per escanejar'
+                : '📱 Móvil conectado — listo para escanear'}
+            </span>
+            {pendingScansCount > 0 && (
+              <span className="px-2.5 py-0.5 rounded-full bg-amber-400/20 border border-amber-400/40 text-amber-200 font-mono text-[11px] font-bold">
+                {language === 'ca'
+                  ? `${pendingScansCount} ${pendingScansCount === 1 ? 'escaneig' : 'escanejos'} en espera`
+                  : `${pendingScansCount} ${pendingScansCount === 1 ? 'escaneo' : 'escaneos'} en espera`}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 ml-auto">
+            <button
+              type="button"
+              onClick={() => (onOpenScannerPanel ? onOpenScannerPanel() : onGoToScanner(false))}
+              className="text-xs bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-3.5 py-2 rounded-xl transition flex items-center gap-1.5 cursor-pointer shadow-sm"
+              id="btn-dashboard-open-scanner-panel"
+            >
+              <QrCode size={14} />
+              {language === 'ca' ? "Panell de l'escàner" : 'Panel del escáner'}
+            </button>
+            <button
+              type="button"
+              onClick={() => onDisconnectScanner?.()}
+              className="text-xs bg-zinc-900/90 hover:bg-rose-950/80 text-rose-300 hover:text-rose-200 border border-rose-500/30 font-bold px-3.5 py-2 rounded-xl transition flex items-center gap-1.5 cursor-pointer"
+              id="btn-dashboard-disconnect-scanner"
+            >
+              <PowerOff size={14} />
+              {language === 'ca' ? 'Desconnectar' : 'Desconectar'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Conditionally render panels according to active tab */}
       {activePanelTab === 'inscripcions' && (
